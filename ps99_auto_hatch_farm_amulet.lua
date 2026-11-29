@@ -960,9 +960,6 @@ do
     G.SprinklerCmds = opt(Client, "SprinklerCmds")
     G.ZoneCmds = opt(Client, "ZoneCmds")
     G.RebirthCmds = opt(Client, "RebirthCmds")
-    G.PTTypes = opt(Library.Types, "PumpkinTycoon")
-    G.PTButtons = (function() local ok, m = pcall(function() return require(Client.PumpkinTycoonCmds.Buttons) end) return ok and m or nil end)()
-    G.PTUpgrades = (function() local ok, m = pcall(function() return require(Client.PumpkinTycoonCmds.Upgrades) end) return ok and m or nil end)()
 end
 
 Loader.step("Reading your settings", 0.22)
@@ -1004,6 +1001,13 @@ end
 local function itemId(item)
     local ok, id = pcall(function() return item:GetId() end)
     return ok and id or nil
+end
+local function itemCount(id)
+    local n = 0
+    for _, item in pairs(inventoryItems()) do
+        if itemId(item) == id then n += (item:GetAmount() or 0) end
+    end
+    return n
 end
 local function diamonds()
     local ls = LocalPlayer:FindFirstChild("leaderstats")
@@ -1051,7 +1055,7 @@ local S = {
     alive = true, on = {}, status = {}, eggs = 0, hatches = 0, perHatch = 0, t0 = os.clock(),
     hatchT0 = 0, eggsAtStart = 0, shrink = 1, target = "-",
     counts = { gifts = 0, relics = 0, presents = 0, balloons = 0, machines = 0, lootboxes = 0, fruits = 0,
-        potions = 0, golden = 0, rainbow = 0, zones = 0, keys = 0, tycoon = 0 },
+        potions = 0, golden = 0, rainbow = 0, zones = 0, keys = 0, mstore = 0 },
 }
 env.__PS99HUB_STATE = S
 local function alive() return S.alive end
@@ -1067,8 +1071,7 @@ end
 -- always puts you back where you were
 local moving = false
 local function withTeleport(fn)
-    -- nothing hops you around while the turkey is being fought
-    if moving or S.turkeyFight then return false end
+    if moving then return false end
     local root = hrp()
     if not root then return false end
     moving = true
@@ -1077,8 +1080,7 @@ local function withTeleport(fn)
     pcall(function()
         root.Anchored = false
         root.AssemblyLinearVelocity = Vector3.zero
-        -- a turkey fight started meanwhile: don't drag you back out of it
-        if not S.turkeyFight then root.CFrame = home end
+        root.CFrame = home
     end)
     moving = false
     if not ok then warn("[PS99 Hub] " .. tostring(err)) end
@@ -1986,8 +1988,8 @@ end
 ----------------------------------------------------------------------
 Loader.step("Starting the features", 0.55)
 local F = {}
-local Tycoon = {}
-env.__PS99HUB_TYCOON = Tycoon
+local MStore = {}
+env.__PS99HUB_MSTORE = MStore
 
 -- loops run every `interval` seconds while their switch is on
 local loops, loopByKey = {}, {}
@@ -2013,10 +2015,10 @@ local loopCursor = 1
 task.spawn(function()
     while alive() do
         local now = os.clock()
-        -- fast lane: tiny, frequent checks (ultimate, tycoon buys, wild throws)
+        -- fast lane: tiny, frequent checks (ultimate, lootboxes)
         -- don't wait behind the heavier features
         for _, l in ipairs(loops) do
-            if l.interval <= 0.5 and S.on[l.key] and now >= l.next and not l.running and (not S.turkeyFight or l.key == "turkeyboss" or l.key == "enchantswap" or l.key == "hugecatch") then
+            if l.interval <= 0.5 and S.on[l.key] and now >= l.next and not l.running then
                 l.next = now + l.interval
                 l.running = true
                 task.spawn(function()
@@ -2031,7 +2033,7 @@ task.spawn(function()
             for offset = 0, total - 1 do
                 local index = ((loopCursor + offset - 1) % total) + 1
                 local l = loops[index]
-                if l.interval > 0.5 and S.on[l.key] and now >= l.next and not l.running and (not S.turkeyFight or l.key == "turkeyboss" or l.key == "enchantswap" or l.key == "hugecatch") then
+                if l.interval > 0.5 and S.on[l.key] and now >= l.next and not l.running then
                     l.next = now + l.interval
                     l.running = true
                     activeLoopWorkers += 1
@@ -2060,8 +2062,8 @@ end)
 -- a boost running out or a zone unlock runs the matching features at once
 do
     local WAKE = {
-        Inventory = { "lootboxes", "eventlootbox", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "eventboosts", "daycareenroll" },
-        Boosts = { "eventboosts", "potions", "fruits" },
+        Inventory = { "lootboxes", "mstgift", "mstdecor", "mstcombine", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "mstboosts", "daycareenroll" },
+        Boosts = { "mstboosts", "potions", "fruits" },
         UnlockedZones = { "zones", "rebirth", "autoquest" },
         Rebirths = { "zones", "autoquest", "equipslots" },
         Goals = { "autoquest" },
@@ -2242,7 +2244,7 @@ do
     local skipConn
     skipConn = RunService.Heartbeat:Connect(function()
         if not alive() then skipConn:Disconnect() return end
-        if (S.on.hatch or S.lastHatching) and G.Variables.OpeningEgg < 1 then G.Variables.OpeningEgg = 1 end
+        if S.on.hatch and G.Variables.OpeningEgg < 1 then G.Variables.OpeningEgg = 1 end
     end)
     local running = false
     local inFlight = 0
@@ -2255,11 +2257,8 @@ do
             G.Variables.OpeningEgg = 1
             S.hatchT0, S.eggsAtStart = os.clock(), S.eggs
             while S.on.hatch and alive() do
-                local egg = not S.turkeyFight and nearestEgg() or nil
-                if S.turkeyFight then
-                    setStatus("hatch", "Paused - fighting the Turkey")
-                    task.wait(0.5)
-                elseif not egg then
+                local egg = nearestEgg()
+                if not egg then
                     S.target = "-"
                     setStatus("hatch", "No egg in range - stand next to one")
                     task.wait(0.25)
@@ -2448,7 +2447,7 @@ do
         for _, pet in pairs(okB and type(list) == "table" and list or {}) do pcall(function() pet:ClearTarget() end) end
     end
 
-    -- Fast Pets: x200 pet movement everywhere (main world, tycoon, any area),
+    -- Fast Pets: x200 pet movement everywhere (main world, event, any area),
     -- no matter which farm is running; just its own switch
     task.spawn(function()
         while alive() do
@@ -2489,27 +2488,20 @@ do
                     and (S.hasVip or not tostring(b:GetAttribute("BreakableID") or ""):find("VIP", 1, true))
             end
             while S.on.farm and alive() and breakFolder do
-                while S.on.tycoonfarm and S.on.farm and alive() and Tycoon.plot() do
-                    setStatus("farm", "Paused - Tycoon Zone Farm is running")
+                while S.on.mstfarm and S.on.farm and alive() and MStore.plot and MStore.plot() do
+                    setStatus("farm", "Paused - Squishy Store Farm is running")
                     task.wait(1)
                 end
                 if (S.resetFarmPets or 0) > (F.farmResetAt or 0) then
                     table.clear(assigned)
                     F.farmResetAt = os.clock()
                 end
-                if S.eventFocus or S.turkeyFight then
-                    setStatus("farm", "Paused while breaking " .. (S.eventFocus or "the Turkey"))
-                    task.wait(0.3)
-                    continue
-                end
                 local root = hrp()
                 -- the whole area: the quest's area if one is locked, otherwise
                 -- the area you are standing in (any distance inside it)
                 local zoneLock, focusWords = S.farmZone or S.areaFarmZone, S.farmFocus
                 local area = zoneLock
-                -- the event island: the game still reports a main-world zone
-                -- there, so use the area of YOUR island you're standing in
-                -- (breakables tagged "<Section>_Zone_<your plot>")
+                -- an event plot: breakables there are tagged "<Zone>_<your plot>"
                 local islandArea
                 -- the game's own Auto Farm: if it's on, farm the area it was
                 -- set in and stay there, even when you walk somewhere else
@@ -2535,26 +2527,8 @@ do
                         end
                         if not autoFarmArea then
                             local okP, parentId = pcall(function() return require(RS.Library.Client.AutoFarmCmds).GetTargetParentId() end)
-                            if okP and type(parentId) == "string" and parentId ~= "PumpkinTycoon" then area, autoFarmArea = parentId, true end
+                            if okP and type(parentId) == "string" then area, autoFarmArea = parentId, true end
                         end
-                    end
-                end
-                if not area and not islandArea and root then
-                    local _, myModel = Tycoon.plot()
-                    if myModel then
-                        local suffix = "_" .. myModel.Name
-                        local best, bestD
-                        for _, b in ipairs(breakFolder:GetChildren()) do
-                            local a = b:GetAttribute("AreaID")
-                            if type(a) == "string" and a:sub(-#suffix) == suffix then
-                                local okP, pos = pcall(function() return b:GetPivot().Position end)
-                                if okP then
-                                    local d = (pos - root.Position).Magnitude
-                                    if not bestD or d < bestD then best, bestD = a, d end
-                                end
-                            end
-                        end
-                        islandArea = best
                     end
                 end
                 if not area and not islandArea then
@@ -2699,200 +2673,160 @@ do
     end)
 end
 
--- PUMPKIN TYCOON (event) -----------------------------------------------
--- Buttons and upgrades are bought through your own plot object
--- (plot:Invoke(verb, id)), not through the Network module. Breakables on
--- the island carry AreaID "<Section>_Zone_<plot>", so the farm locks onto
--- the highest zone you own and moves up as soon as a new one is bought.
+-- SQUISHY TRADING (Mystery Store event) ----------------------------------
+-- Your store is an event plot: levels, box merging and decor go
+-- through plot:Invoke with the event's verbs, upgrades through the normal
+-- event-upgrade remote (paid in Store Coins). Customers buy whatever sits on
+-- the booth by themselves; the booth only refills while you stand on the
+-- Stock Pad, so the store farm parks you there and lets the pets fly out.
 do
-    local T
+    local M
     local function mods()
-        if T then return T end
+        if M then return M end
         local ok, m = pcall(function()
             local Lib = RS.Library
             return {
-                Cmds = require(Lib.Client.PumpkinTycoonCmds),
-                Island = require(Lib.Client.PumpkinTycoonCmds.Island),
-                ButtonsClient = require(Lib.Client.PumpkinTycoonCmds.Buttons),
-                UpgradesClient = require(Lib.Client.PumpkinTycoonCmds.Upgrades),
-                Types = require(Lib.Types.PumpkinTycoon),
-                Buttons = require(Lib.Types.PumpkinTycoon.Buttons),
-                Upgrades = require(Lib.Types.PumpkinTycoon.Upgrades),
-                Util = require(Lib.Util.PumpkinTycoonButtons),
-                UpUtil = require(Lib.Util.PumpkinTycoonUpgrades),
+                Types = require(Lib.Types.MysteryStore),
+                Boxes = require(Lib.Types.MysteryStore.Boxes),
+                Buttons = require(Lib.Types.MysteryStore.Buttons),
+                Upgrades = require(Lib.Types.MysteryStore.Upgrades),
+                Decor = require(Lib.Types.MysteryStore.Decor),
+                Prices = require(Lib.Util.MysteryStoreButtons),
+                Combine = require(Lib.Util.MysteryStoreCombine),
+                DecorUtil = require(Lib.Util.MysteryStoreDecor),
+                UpUtil = require(Lib.Util.MysteryStoreUpgrades),
+                Boosts = require(Lib.Util.MysteryStoreBoosts),
+                Gift = require(Lib.Util.MysteryStoreGift),
+                ClientPlot = require(Lib.Client.PlotCmds.ClientPlot),
+                Pad = require(Lib.Client.MysteryStoreCmds.Pad),
+                EU = require(Lib.Client.EventUpgradeCmds),
                 Items = require(Lib.Items),
             }
         end)
-        if ok then T = m end
-        return T
+        if ok then M = m end
+        return M
     end
-    -- farming first: these make the zone farm faster, the rest come after
-    -- island farming is capped by how fast breakables respawn (pets already
-    -- clear them as they appear), so faster spawns come first, then coins
-    local UPGRADE_ORDER = { "RespawnSpeed", "PumpkinCoins", "SpawnLuck", "PumpkinDamage", "EggLuck", "ChaseOdds", "StockSlots", "MerchantLuck" }
+    MStore.mods = mods
 
-    function Tycoon.plot()
+    -- cheapest first wins; on a tie the earlier one here goes first
+    local UPGRADE_ORDER = { "BoothSlots", "PadSpeed", "CustomerFlow", "CoinYield", "BoxDrops" }
+    local UPGRADE_NAMES = { BoothSlots = "Booth Slots", PadSpeed = "Pad Speed", CustomerFlow = "More Customers", CoinYield = "Coin Bonus", BoxDrops = "Box Drops" }
+
+    function MStore.plot()
         local m = mods()
         if not m then return nil end
-        local okI, inst = pcall(m.Cmds.Instance)
-        if not (okI and inst) then return nil end
-        local okP, plot = pcall(m.Island.Plot)
+        local inst = inInstance()
+        if inst ~= nil and inst ~= m.Types.INSTANCE_ID then return nil end
+        local okP, plot = pcall(m.ClientPlot.GetLocal, m.Types.PLOT_DIR)
         if not (okP and plot) then return nil end
+        local okD, dead = pcall(function() return plot:IsDestroyed() end)
+        if okD and dead then return nil end
         local okM, model = pcall(function() return plot:GetModel() end)
-        if not (okM and model) then return nil end
+        if not (okM and model and model.Parent) then return nil end
         return plot, model, m
     end
-    function Tycoon.coins(m)
+    function MStore.coins(m)
         local ok, n = pcall(function() return m.Items.Currency(m.Types.COIN):CountAny() end)
         return ok and tonumber(n) or 0
     end
-    function Tycoon.state(plot, m)
-        local ok, st = pcall(function() return plot:Save(m.Types.VAR.Buttons) end)
-        return ok and st or nil
+    function MStore.level(plot)
+        local ok, lv = pcall(function() return plot:Save(M.Types.VAR.Level) end)
+        return ok and tonumber(lv) or 1
     end
-    function Tycoon.zoneCount(m)
-        local ok, p2 = pcall(m.Cmds.Part2)
-        local part2 = ok and p2 == true
-        return part2 and #m.Types.ZONES or m.Types.PART1_ZONES, part2
-    end
-    -- highest zone you own = the best paying one
-    function Tycoon.bestZone()
-        local plot, model, m = Tycoon.plot()
-        if not plot then return nil end
-        local st = Tycoon.state(plot, m)
-        local count = Tycoon.zoneCount(m)
-        local ok, idx = pcall(m.Util.FarmZone, st, count)
-        if not (ok and idx) then return nil end
-        local okS, slab = pcall(m.Util.ZoneSlab, model, idx)
-        return idx, m.Types.ZONES[idx].Section, okS and slab or nil, m.Types.ZONES[idx].DisplayName, m.Types.ZONES[idx].Egg
-    end
-
-    -- the spot on the zone floor that is closest to that zone's egg, so you
-    -- farm the zone and can hatch its egg from the same place
-    function Tycoon.standSpot(slab, eggName)
-        local eggPos
-        pcall(function()
-            for _, e in pairs(G.CustomEggsCmds.All()) do
-                if e._id == eggName then eggPos = e._position break end
+    -- unlocked stacks only, the biggest one first (that's the one merged)
+    function MStore.boxStack(m, tier)
+        local box = m.Boxes.Box(tier)
+        if not box then return 0, nil end
+        local ok, list = pcall(function() return m.Items.Lootbox(box.Id):FindAny() end)
+        local total, best, bestAmt = 0, nil, 0
+        for _, it in ipairs(ok and type(list) == "table" and list or {}) do
+            local okL, locked = pcall(function() return it:IsLocked() end)
+            if not (okL and locked) then
+                local n = tonumber(it:GetAmount()) or 0
+                total += n
+                if n > bestAmt then best, bestAmt = it, n end
             end
-        end)
-        local top = slab.Size.Y / 2 + 3
-        if not eggPos then return slab.CFrame * CFrame.new(0, top, 0), nil end
-        local margin = 3
-        local rel = slab.CFrame:PointToObjectSpace(eggPos)
-        local hx, hz = math.max(0, slab.Size.X / 2 - margin), math.max(0, slab.Size.Z / 2 - margin)
-        local spot = slab.CFrame:PointToWorldSpace(Vector3.new(math.clamp(rel.X, -hx, hx), top, math.clamp(rel.Z, -hz, hz)))
-        local face = Vector3.new(eggPos.X, spot.Y, eggPos.Z)
-        if (face - spot).Magnitude < 0.5 then return CFrame.new(spot), eggPos end
-        return CFrame.lookAt(spot, face), eggPos
+        end
+        return total, best
     end
-    -- the next things you can buy, cheapest first
-    local function buyable(plot, m)
-        local st = Tycoon.state(plot, m)
-        if type(st) ~= "table" then return {}, 0 end
-        local count, part2 = Tycoon.zoneCount(m)
-        local okM, mult = pcall(m.ButtonsClient.PriceMult)
-        mult = okM and mult or nil
-        local list, waiting = {}, nil
-        for _, b in ipairs(m.Buttons.BUTTONS) do
-            if b.Id ~= m.Buttons.REBIRTH_PAD then
-                local okV, vis = pcall(m.Util.Visible, st, b, count, part2)
-                if okV and vis then
-                    local okP, price = pcall(m.Util.Price, b, mult)
-                    if okP and type(price) == "number" then
-                        list[#list + 1] = { button = b, price = price }
-                    end
+    function MStore.boxCounts(m)
+        local out, sum = {}, 0
+        for i = 1, m.Boxes.Count() do
+            out[i] = (MStore.boxStack(m, i))
+            sum += out[i]
+        end
+        return out, sum
+    end
+    function MStore.booth(plot, m)
+        local okB, booth = pcall(function() return plot:Save(m.Types.VAR.Booth) end)
+        local filled = 0
+        for k, v in pairs(okB and type(booth) == "table" and booth or {}) do
+            if m.Types.SlotIndex(tostring(k)) and type(v) == "table" and type(v.Id) == "string" then filled += 1 end
+        end
+        local base = tonumber(select(2, pcall(m.Upgrades.BoothBase))) or 6
+        local okP, extra = pcall(m.UpUtil.Power, LocalPlayer, "BoothSlots")
+        local cap = math.clamp(base + math.floor(okP and tonumber(extra) or 0), base, tonumber(m.Pad.MAX_SLOTS) or 12)
+        return filled, cap
+    end
+    function MStore.padCFrame(model)
+        local pad = model:FindFirstChild("StockPad")
+        return pad and pad:IsA("BasePart") and (pad.CFrame * CFrame.new(0, pad.Size.Y / 2 + 3, 0)) or nil
+    end
+    function MStore.onPad(model, root)
+        local pad = model:FindFirstChild("StockPad")
+        if not (pad and root) then return false end
+        local rel = pad.CFrame:PointToObjectSpace(root.Position)
+        return math.abs(rel.X) <= pad.Size.X / 2 - 0.5 and math.abs(rel.Z) <= pad.Size.Z / 2 - 0.5 and math.abs(rel.Y) <= 8
+    end
+    function MStore.nextLevel(plot, m)
+        local level = MStore.level(plot)
+        local nxt = level + 1
+        if nxt > #m.Types.LEVELS then return level, nil, nil end
+        local okP, price = pcall(m.Prices.Price, nxt)
+        return level, nxt, okP and tonumber(price) or nil
+    end
+    function MStore.upgradeTier(m, track)
+        local ok, tier = pcall(m.EU.GetTier, m.Upgrades.Id(track))
+        return ok and tonumber(tier) or 0
+    end
+    -- breakables of your own store floor (anything the store spawned inside
+    -- its break zone, whatever the area id ends up called)
+    function MStore.breakables(model)
+        local zone = model:FindFirstChild("BreakArea")
+        zone = zone and zone:FindFirstChild("BREAK_ZONES")
+        zone = zone and zone:FindFirstChildWhichIsA("BasePart")
+        local folder = G.THINGS:FindFirstChild("Breakables")
+        local out = {}
+        if not folder then return out end
+        local centre, reach
+        if zone then
+            centre = zone.Position
+            reach = math.max(zone.Size.X, zone.Size.Z) / 2 + 40
+        end
+        local suffix = "_" .. model.Name
+        for _, b in ipairs(folder:GetChildren()) do
+            if b:IsA("Model") and b:GetAttribute("ParentID") == "MysteryStore" then
+                local ok = false
+                if centre then
+                    local okP, pos = pcall(function() return b:GetPivot().Position end)
+                    ok = okP and (pos - centre).Magnitude <= reach
+                else
+                    local area = b:GetAttribute("AreaID")
+                    ok = type(area) == "string" and area:sub(-#suffix) == suffix
                 end
+                if ok then out[#out + 1] = b end
             end
         end
-        table.sort(list, function(a, b) return a.price < b.price end)
-        return list
+        return out
     end
 
-    local function opensBreakArea(b)
-        return type(b.Id) == "string" and (b.Id:match("_Zone$") ~= nil)
-    end
-
-    loop("tycoon", 0.25, function()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return setStatus("tycoon", "Join the Pumpkin Tycoon event to use this") end
-        local list = buyable(plot, m)
-        local coins = Tycoon.coins(m)
-        local boughtNow = 0
-        for _, entry in ipairs(list) do
-            if not S.on.tycoon then break end
-            if entry.price > coins then break end
-            local ok, success, reason = pcall(function() return plot:Invoke(m.Buttons.VERB_BUY, entry.button.Id) end)
-            if ok and success == true then
-                boughtNow += 1
-                S.counts.tycoon += 1
-                coins = Tycoon.coins(m)
-                setStatus("tycoon", ("Bought %s  ·  %d this session"):format(entry.button.Display or entry.button.Id, S.counts.tycoon))
-                if opensBreakArea(entry.button) then
-                    UI.toast("NEW BREAKABLE ZONE", (entry.button.Display or entry.button.Id) .. " - farm moved there", THEME.good)
-                    local h = UI.handles and UI.handles.tycoonfarm
-                    if h then h.set(true, true) end
-                    Tycoon.retarget = true
-                    -- a new area was bought: pets (and the game's Auto Farm) move there
-                    Tycoon.moveToNewArea = true
-                end
-                task.wait(0.3)
-            else
-                setStatus("tycoon", ("%s refused: %s"):format(entry.button.Id, tostring(reason or success)))
-                break
-            end
-        end
-        if boughtNow == 0 then
-            local nextUp = list[1]
-            if nextUp then
-                setStatus("tycoon", ("Next: %s  ·  %s / %s coins"):format(nextUp.button.Display or nextUp.button.Id, short(coins), short(nextUp.price)))
-            else
-                setStatus("tycoon", "Everything in the tycoon is bought")
-            end
-        end
-    end)
-
-    loop("tycoonupgrades", 0.5, function()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return setStatus("tycoonupgrades", "Join the Pumpkin Tycoon event to use this") end
-        local okT, tokens = pcall(m.UpgradesClient.Tokens)
-        tokens = okT and tonumber(tokens) or 0
-        local best, cheapest
-        for _, id in ipairs(UPGRADE_ORDER) do
-            if m.Upgrades.ROWS[id] and not best then
-                local tier = m.UpgradesClient.Tier(id) or 0
-                local okMax, max = pcall(m.UpUtil.MaxTier, id)
-                if okMax and tier < max then
-                    local okC, cost = pcall(m.UpgradesClient.Cost, id, tier + 1)
-                    if okC and type(cost) == "number" then
-                        if cost <= tokens then best = { id = id, cost = cost, tier = tier + 1 }
-                        elseif not cheapest or cost < cheapest.cost then cheapest = { id = id, cost = cost, tier = tier + 1 } end
-                    end
-                end
-            end
-        end
-        if not best then
-            if not cheapest then return setStatus("tycoonupgrades", "Every token upgrade is maxed") end
-            return setStatus("tycoonupgrades", ("Saving for %s tier %d  ·  %d / %d tokens"):format(cheapest.id, cheapest.tier, tokens, cheapest.cost))
-        end
-        local ok, success, reason = pcall(function() return plot:Invoke(m.UpgradesClient.VERB_BUY, best.id) end)
-        if ok and success == true then
-            S.counts.tycoon += 1
-            setStatus("tycoonupgrades", ("%s -> tier %d for %d tokens"):format(best.id, best.tier, best.cost))
-        else
-            setStatus("tycoonupgrades", ("%s refused: %s"):format(best.id, tostring(reason or success)))
-        end
-    end)
-
-    -- zone farm: stand in the best zone, pets on every breakable there
+    -- STORE FARM: pets on every store breakable, you parked on the Stock Pad
     local running = false
-    function Tycoon.startFarm()
+    function MStore.startFarm()
         if running then return end
         running = true
         task.spawn(function()
-            local section, slab, zoneName, lastTp, spot, eggName = nil, nil, nil, 0, nil, nil
-            local hits, prefix = 0, nil
-            local assigned = {}
+            local assigned, hits, lastTp = {}, 0, 0
             local lootConn
             local lootFolder = G.THINGS:FindFirstChild("Lootbags")
             if lootFolder then
@@ -2901,95 +2835,35 @@ do
                     pcall(G.Network.Fire, "Lootbags_Claim", { item.Name })
                 end)
             end
-            while S.on.tycoonfarm and alive() do
-                local plot = Tycoon.plot()
+            while S.on.mstfarm and alive() do
+                local plot, model = MStore.plot()
                 if not plot then
-                    setStatus("tycoonfarm", "Only works inside the Pumpkin Tycoon")
-                    task.wait(1)
+                    setStatus("mstfarm", "Only works inside your Squishy Trading store")
+                    task.wait(1.5)
                 else
-                    if (S.resetFarmPets or 0) > (Tycoon.farmResetAt or 0) then
+                    if (S.resetFarmPets or 0) > (MStore.farmResetAt or 0) then
                         table.clear(assigned)
-                        Tycoon.farmResetAt = os.clock()
-                    end
-                    if S.eventFocus or S.turkeyFight then
-                        -- an event fight (turkey, orchard chest) has the pets
-                        setStatus("tycoonfarm", "Paused while breaking " .. (S.eventFocus or "the Turkey"))
-                        task.wait(0.3)
-                        continue
-                    end
-                    if not prefix or Tycoon.retarget then
-                        Tycoon.retarget = false
-                        local idx
-                        idx, section, slab, zoneName, eggName = Tycoon.bestZone()
-                        -- exact area of YOUR island: "<Section>_Zone_<your plot>";
-                        -- other players' islands share the same prefix
-                        local _, myModel = Tycoon.plot()
-                        prefix = (section and myModel) and (section .. "_Zone_" .. myModel.Name) or nil
-                        spot = slab and Tycoon.standSpot(slab, eggName) or nil
-                        Tycoon.spot, Tycoon.eggName = spot, eggName
-                        lastTp = 0
+                        MStore.farmResetAt = os.clock()
                     end
                     local root = hrp()
-                    -- the game's own Auto Farm wins: farm the area it was set in
-                    -- and never move you (teleporting would switch it off)
-                    local afPrefix
-                    -- just bought a new area: go there and re-start the game's Auto
-                    -- Farm from inside it, so everything moves to the new area
-                    if Tycoon.moveToNewArea and spot and root and not moving then
-                        Tycoon.moveToNewArea = false
-                        local AF
-                        pcall(function() AF = require(RS.Library.Client.AutoFarmCmds) end)
-                        local hadAutoFarm = AF and select(2, pcall(AF.IsEnabled)) == true
+                    local padCF = MStore.padCFrame(model)
+                    if S.on.mstpark ~= false and root and padCF and not moving
+                        and not MStore.onPad(model, root) and os.clock() - lastTp > 3 then
                         root.AssemblyLinearVelocity = Vector3.zero
-                        root.CFrame = spot
+                        root.CFrame = padCF
                         lastTp = os.clock()
-                        task.wait(1)
-                        if AF and hadAutoFarm then
-                            pcall(AF.Disable)
-                            task.wait(0.3)
-                            pcall(AF.Enable)
-                        end
-                        UI.toast("NEW AREA", ("Pets moved to %s"):format(tostring(zoneName or section)), THEME.good)
                     end
-                    pcall(function()
-                        local AF = require(RS.Library.Client.AutoFarmCmds)
-                        if AF.IsEnabled() then
-                            local part = AF.GetWholeFarmZone()
-                            local _, myModel = Tycoon.plot()
-                            if typeof(part) == "Instance" and myModel and part:IsDescendantOf(myModel) then
-                                afPrefix = part.Name .. "_" .. myModel.Name
-                            end
-                        end
-                    end)
-                    Tycoon.autoFarmArea = afPrefix
-                    if not afPrefix and spot and root and not moving then
-                        local off = root.Position - spot.Position
-                        if Vector3.new(off.X, 0, off.Z).Magnitude > 6 and os.clock() - lastTp > 3 then
-                            root.AssemblyLinearVelocity = Vector3.zero
-                            root.CFrame = spot
-                            lastTp = os.clock()
-                        end
-                    end
-                    local valid = {}
-                    local useArea = afPrefix or prefix
-                    if useArea then
-                        for _, b in ipairs(G.THINGS.Breakables:GetChildren()) do
-                            local area = b:GetAttribute("AreaID")
-                            if b:IsA("Model") and area == useArea then valid[#valid + 1] = b end
-                        end
-                    end
-                    -- same fast targeting as Fast Farm: every pet on its own
-                    -- breakable via the game's SetTarget, kept until it breaks
+                    local valid = MStore.breakables(model)
                     local petCount, busy = F.drivePets(assigned, valid)
                     if #valid > 0 and petCount > 0 then
                         hits += 1
-                        if hits % 15 == 0 then
-                            setStatus("tycoonfarm", afPrefix and ("Farming %s (your Auto Farm area)  ·  %d pets on %d of %d breakables"):format((afPrefix:gsub("_Zone_%d+$", "")), petCount, busy, #valid)
-                                or ("Farming %s  ·  %d pets on %d of %d breakables"):format(tostring(zoneName or section), petCount, busy, #valid))
+                        if hits % 15 == 1 then
+                            setStatus("mstfarm", ("Farming your store  ·  %d pets on %d of %d breakables%s"):format(petCount, busy, #valid,
+                                (root and MStore.onPad(model, root)) and "  ·  on the Stock Pad" or ""))
                         end
                         task.wait(0.1)
                     else
-                        setStatus("tycoonfarm", ("Waiting for breakables in %s"):format(tostring(zoneName or section or "-")))
+                        setStatus("mstfarm", petCount == 0 and "No pets equipped" or "Waiting for store breakables to respawn")
                         task.wait(0.5)
                     end
                 end
@@ -2999,6 +2873,307 @@ do
             running = false
         end)
     end
+
+    -- AUTO RESTOCK: hop onto the Stock Pad whenever the booth has a gap,
+    -- wait for it to fill, then go back to where you were
+    local lastRestock = 0
+    loop("mststock", 1, function()
+        local plot, model, m = MStore.plot()
+        if not plot then return setStatus("mststock", "Join Squishy Trading to use this") end
+        local filled, cap = MStore.booth(plot, m)
+        local _, total = MStore.boxCounts(m)
+        local root = hrp()
+        if filled >= cap then
+            return setStatus("mststock", ("Booth full  ·  %d / %d slots  ·  %s boxes left"):format(filled, cap, commas(total)))
+        end
+        if total <= 0 then
+            return setStatus("mststock", ("Booth %d / %d  ·  out of boxes - farm the store for more"):format(filled, cap))
+        end
+        if root and MStore.onPad(model, root) then
+            return setStatus("mststock", ("Restocking on the pad  ·  %d / %d slots"):format(filled, cap))
+        end
+        if os.clock() - lastRestock < 4 or moving then return end
+        local padCF = MStore.padCFrame(model)
+        if not padCF then return setStatus("mststock", "Couldn't find your Stock Pad") end
+        lastRestock = os.clock()
+        local before = filled
+        withTeleport(function(r)
+            r.AssemblyLinearVelocity = Vector3.zero
+            r.CFrame = padCF
+            local t0 = os.clock()
+            while os.clock() - t0 < 12 and S.on.mststock and alive() do
+                local f, c = MStore.booth(plot, m)
+                if f >= c then break end
+                task.wait(0.25)
+            end
+        end)
+        lastRestock = os.clock()
+        local after, cap2 = MStore.booth(plot, m)
+        S.counts.mstock = (S.counts.mstock or 0) + math.max(0, after - before)
+        setStatus("mststock", ("Restocked %d box%s  ·  booth %d / %d  ·  %s this session"):format(math.max(0, after - before),
+            after - before == 1 and "" or "es", after, cap2, commas(S.counts.mstock)))
+    end)
+
+    -- AUTO LEVELS: next store level as soon as you can pay for it
+    loop("mstlevel", 1.5, function()
+        local plot, model, m = MStore.plot()
+        if not plot then return setStatus("mstlevel", "Join Squishy Trading to use this") end
+        local level, nxt, price = MStore.nextLevel(plot, m)
+        if not nxt then return setStatus("mstlevel", ("Store is fully built  ·  level %d"):format(level)) end
+        -- just bought one and the save hasn't caught up yet
+        if MStore.boughtLevel and level < MStore.boughtLevel and os.clock() - (MStore.boughtAt or 0) < 6 then return end
+        if not price then return setStatus("mstlevel", ("Level %d is locked by the game for now"):format(nxt)) end
+        local coins = MStore.coins(m)
+        if coins < price then
+            return setStatus("mstlevel", ("Next: Level %d  ·  %s / %s coins"):format(nxt, short(coins), short(price)))
+        end
+        local function buy()
+            local ok, a, b = pcall(function() return plot:Invoke(m.Buttons.VERB_BUY, nxt) end)
+            return ok and a == true, tostring(ok and (b or a) or a)
+        end
+        local done, why = buy()
+        local lw = why:lower()
+        if not done and not (lw:find("coin") or lw:find("owned") or lw:find("locked") or lw:find("first")) then
+            -- some builds want you on the level pad: go press it, then come back
+            local okS, spot = pcall(m.Prices.ResolvedSpot, model, nxt)
+            if okS and typeof(spot) == "CFrame" then
+                withTeleport(function(r)
+                    r.AssemblyLinearVelocity = Vector3.zero
+                    r.CFrame = spot * CFrame.new(0, 3, 0)
+                    task.wait(0.6)
+                    done, why = buy()
+                end)
+            end
+        end
+        if done then
+            MStore.boughtLevel, MStore.boughtAt = nxt, os.clock()
+            S.counts.mstore = (S.counts.mstore or 0) + 1
+            UI.toast("STORE LEVEL UP", ("Your store is now level %d"):format(nxt), THEME.good)
+            setStatus("mstlevel", ("Bought Level %d for %s coins"):format(nxt, short(price)))
+            F.kick("mstdecor")
+        else
+            setStatus("mstlevel", ("Level %d refused: %s"):format(nxt, why))
+        end
+    end)
+
+    -- AUTO UPGRADES: cheapest store upgrade first. While a store level is
+    -- being saved for, only small upgrades (<= 15% of it) are bought so the
+    -- level isn't pushed back.
+    loop("mstupgrades", 1, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstupgrades", "Join Squishy Trading to use this") end
+        local bought = {}
+        for _ = 1, 10 do
+            if not S.on.mstupgrades then break end
+            local coins = MStore.coins(m)
+            local _, nxt, levelPrice = MStore.nextLevel(plot, m)
+            local saving = S.on.mstlevel and nxt and levelPrice
+            if saving and coins >= levelPrice then
+                return setStatus("mstupgrades", ("Letting Auto Levels buy Level %d first"):format(nxt))
+            end
+            local best, cheapest, maxed = nil, nil, 0
+            for _, track in ipairs(UPGRADE_ORDER) do
+                local tier = MStore.upgradeTier(m, track)
+                local okM, max = pcall(m.Upgrades.MaxTier, track)
+                max = okM and tonumber(max) or 0
+                if tier >= max then
+                    maxed += 1
+                else
+                    local okC, cost = pcall(m.Upgrades.Price, track, tier + 1)
+                    cost = okC and tonumber(cost) or nil
+                    if cost then
+                        local entry = { track = track, tier = tier + 1, cost = cost }
+                        local allowed = not saving or cost <= levelPrice * 0.15
+                        if allowed and cost <= coins and (not best or cost < best.cost) then best = entry end
+                        if not cheapest or cost < cheapest.cost then cheapest = entry end
+                    end
+                end
+            end
+            if not best then
+                if #bought > 0 then break end
+                if maxed >= #UPGRADE_ORDER then return setStatus("mstupgrades", "Every store upgrade is maxed") end
+                if cheapest then
+                    return setStatus("mstupgrades", ("Saving for %s %d  ·  %s / %s coins%s"):format(UPGRADE_NAMES[cheapest.track] or cheapest.track,
+                        cheapest.tier, short(coins), short(cheapest.cost), saving and ("  ·  Level %d first"):format(nxt) or ""))
+                end
+                return setStatus("mstupgrades", "No upgrade prices yet")
+            end
+            local ok, a, b = pcall(m.EU.Purchase, m.Upgrades.Id(best.track))
+            if ok and a then
+                S.counts.mstore = (S.counts.mstore or 0) + 1
+                bought[#bought + 1] = ("%s %d"):format(UPGRADE_NAMES[best.track] or best.track, best.tier)
+                -- the save catches up a moment later; price the next one off the new tier
+                local t0 = os.clock()
+                while os.clock() - t0 < 2 and MStore.upgradeTier(m, best.track) < best.tier do task.wait(0.1) end
+            else
+                setStatus("mstupgrades", ("%s refused: %s"):format(UPGRADE_NAMES[best.track] or best.track, tostring(ok and b or a)))
+                break
+            end
+        end
+        if #bought > 0 then setStatus("mstupgrades", "Bought " .. table.concat(bought, ", ")) end
+    end)
+
+    -- AUTO MERGE: boxes into the next tier in the merge machine, keeping a
+    -- stock of every tier back so the booth (and celebrity orders) never run dry
+    loop("mstcombine", 3, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstcombine", "Join Squishy Trading to use this") end
+        local upTo = math.clamp(math.floor(tonumber(Settings.values.mstCombineTo) or 3), 2, m.Boxes.Count())
+        local keep = math.max(0, math.floor(tonumber(Settings.values.mstKeepBoxes) or 40))
+        local made, why = {}, nil
+        for tier = 1, upTo - 1 do
+            if not S.on.mstcombine then break end
+            local ratio = tonumber(select(2, pcall(m.Combine.Ratio, tier))) or 0
+            local have, stack = MStore.boxStack(m, tier)
+            if ratio > 0 and stack then
+                local sets = math.min(math.floor(math.max(0, math.min(have, tonumber(stack:GetAmount()) or 0) - keep) / ratio), m.Combine.MAX_SETS or 1000)
+                if sets >= 1 then
+                    local ok, a, b, _, n = pcall(function() return plot:Invoke(m.Types.NET.CombineBoxes, stack:GetUID(), sets) end)
+                    if ok and a == true then
+                        local got = tonumber(n) or sets
+                        S.counts.mstmerge = (S.counts.mstmerge or 0) + got
+                        made[#made + 1] = ("%d %s"):format(got, m.Boxes.Box(tier + 1).Name)
+                        task.wait(0.5)
+                    else
+                        why = tostring(ok and (b or a) or a)
+                        break
+                    end
+                end
+            end
+        end
+        if #made > 0 then
+            setStatus("mstcombine", ("Merged into %s  ·  %s this session"):format(table.concat(made, ", "), commas(S.counts.mstmerge)))
+        elseif why then
+            setStatus("mstcombine", "Merge refused: " .. why)
+        else
+            local counts = MStore.boxCounts(m)
+            local parts = {}
+            for i = 1, upTo do parts[#parts + 1] = ("%s %s"):format(commas(counts[i] or 0), (m.Boxes.Box(i).Name:gsub(" Box$", ""))) end
+            setStatus("mstcombine", ("Nothing to merge (keeping %d of each)  ·  %s"):format(keep, table.concat(parts, " · ")))
+        end
+    end)
+
+    -- AUTO DECOR: best decor you own onto your plinths (empty ones first,
+    -- then swaps a weaker piece out for a better one)
+    loop("mstdecor", 8, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstdecor", "Join Squishy Trading to use this") end
+        local okN, count = pcall(m.DecorUtil.Count, plot)
+        count = okN and tonumber(count) or 0
+        if count <= 0 then return setStatus("mstdecor", "No plinths in your store yet") end
+        local okPl, placed = pcall(m.DecorUtil.Placed, plot)
+        placed = okPl and type(placed) == "table" and placed or {}
+        local function tierOf(id)
+            local p = id and m.Decor.Piece(id)
+            return p and tonumber(p.Tier) or 0
+        end
+        -- spare pieces in the bag, best first
+        local spare = {}
+        for _, id in ipairs(m.Decor.IDS) do
+            local ok, list = pcall(function() return m.Items.Misc(id):FindAny() end)
+            for _, it in ipairs(ok and type(list) == "table" and list or {}) do
+                local okL, locked = pcall(function() return it:IsLocked() end)
+                if not (okL and locked) then
+                    for _ = 1, math.min(12, tonumber(it:GetAmount()) or 0) do spare[#spare + 1] = id end
+                end
+            end
+        end
+        table.sort(spare, function(a, b) return tierOf(a) > tierOf(b) end)
+        local moves = 0
+        for _, id in ipairs(spare) do
+            -- empty plinth first, otherwise the weakest one if this is better
+            local slot, slotTier
+            for i = 1, count do
+                local t = tierOf(placed[i])
+                if not placed[i] then slot, slotTier = i, 0 break end
+                if not slotTier or t < slotTier then slot, slotTier = i, t end
+            end
+            if not slot or tierOf(id) <= slotTier then break end
+            local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.PlaceDecor, slot, id) end)
+            if ok and a == true then
+                placed[slot] = id
+                moves += 1
+                task.wait(0.4)
+            else
+                setStatus("mstdecor", ("Plinth %d refused: %s"):format(slot, tostring(ok and (b or a) or a)))
+                return
+            end
+        end
+        local filled = 0
+        for i = 1, count do if placed[i] then filled += 1 end end
+        local okPct, pct = pcall(m.DecorUtil.Percent, plot)
+        setStatus("mstdecor", ("%s%d / %d plinths decorated  ·  +%s%% customer rarity"):format(moves > 0 and ("Placed %d  ·  "):format(moves) or "",
+            filled, count, okPct and tostring(pct) or "?"))
+    end)
+
+    -- AUTO STORE BOOSTS: Customer Rarity and Box Drops from your bag, best
+    -- tier first, only once the previous one ran out
+    loop("mstboosts", 6, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstboosts", "Join Squishy Trading to use this") end
+        local okC, CC = pcall(function() return require(RS.Library.Client.ConsumableCmds) end)
+        if not okC then return setStatus("mstboosts", "Boosts aren't in this game version") end
+        local PB = m.Boosts
+        local boosts = (save() or {}).Boosts or {}
+        local items = inventoryItems(true)
+        local parts, used = {}, {}
+        for _, axis in ipairs(PB.AXES) do
+            local remain = 0
+            for _, id in ipairs(PB.IDS[axis] or {}) do
+                for _, bst in pairs(boosts[id] or {}) do
+                    if type(bst) == "table" then remain = math.max(remain, tonumber(bst.remaining) or 0) end
+                end
+            end
+            local name = PB.ITEMS[axis]
+            if remain < 20 then
+                local pick, pickTier
+                for _, it in pairs(items) do
+                    if itemId(it) == name and (tonumber(it:GetAmount()) or 0) > 0 then
+                        local okT, tier = pcall(function() return it:GetTier() end)
+                        tier = okT and tonumber(tier) or 1
+                        if not pickTier or tier > pickTier then pick, pickTier = it, tier end
+                    end
+                end
+                if pick then
+                    local ok, a, b = pcall(CC.Consume, pick, 1)
+                    if ok and a then
+                        used[#used + 1] = ("%s %s"):format(name, ({ "I", "II", "III" })[pickTier] or tostring(pickTier))
+                        remain = 60
+                    else
+                        parts[#parts + 1] = name .. ": " .. tostring(ok and b or a)
+                    end
+                    task.wait(0.4)
+                else
+                    parts[#parts + 1] = "no " .. name
+                end
+            end
+            if remain >= 20 then parts[#parts + 1] = ("%s %dm"):format(name:gsub(" Boost$", ""), math.floor(remain / 60)) end
+        end
+        setStatus("mstboosts", (#used > 0 and ("Started " .. table.concat(used, ", ") .. "  ·  ") or "") .. table.concat(parts, "  ·  "))
+    end)
+
+    -- AUTO SQUISHY GIFTS: the event's gift box, opened in batches
+    loop("mstgift", 2, function()
+        local m = mods()
+        if not m then return setStatus("mstgift", "Squishy Trading isn't in this game version") end
+        local giftId = m.Gift.ID
+        local item
+        for _, it in pairs(inventoryItems(true)) do
+            if itemId(it) == giftId then item = it break end
+        end
+        local have = item and tonumber(item:GetAmount()) or 0
+        if have <= 0 then return setStatus("mstgift", ("No %ss  ·  %s opened this session"):format(giftId, commas(S.counts.mstgift or 0))) end
+        local amt = math.min(have, S.mstGiftCap or 25)
+        local ok, a, b = pcall(G.LootboxCmds.Open, item, amt)
+        if ok and a then
+            S.counts.mstgift = (S.counts.mstgift or 0) + amt
+            S.mstGiftCap = math.min(100, amt + 10)
+            setStatus("mstgift", ("Opened %d %s%s  ·  %s this session"):format(amt, giftId, amt == 1 and "" or "s", commas(S.counts.mstgift)))
+        else
+            S.mstGiftCap = math.max(1, math.floor(amt / 2))
+            setStatus("mstgift", "Open refused: " .. tostring(ok and b or a))
+        end
+    end)
 end
 -- EQUIP BEST / ANTI AFK ----------------------------------------------
 loop("equipbest", 8, function()
@@ -3118,19 +3293,6 @@ do
         setStatus("presents", ("%d presents found this session"):format(S.counts.presents))
     end)
 end
-loop("turkeys", 2, function()
-    local found = 0
-    for _, model in ipairs(CollectionService:GetTagged("Turkey")) do
-        local id = model:GetAttribute("Id")
-        id = (typeof(id) == "string" and #id > 0) and id or model.Name
-        if not (save().TurkeysFound or {})[id] then
-            local ok = invoke("HiddenTurkey_Found", id)
-            if ok then found += 1 pcall(function() model:Destroy() end) end
-        end
-    end
-    local total = 0 for _ in pairs(save().TurkeysFound or {}) do total += 1 end
-    setStatus("turkeys", ("%d turkeys found  ·  they appear as you explore"):format(total))
-end)
 loop("daycare", 5, function()
     if G.DaycareCmds and pcall(G.DaycareCmds.Claim) then setStatus("daycare", "Collected finished daycare pets  ·  " .. os.date("%H:%M")) end
 end)
@@ -3363,9 +3525,6 @@ end)
 -- instant boxes go up to 100 at once, boxes that drop on the floor shrink
 -- their batch whenever the game says there is not enough space
 local lootBatch = {}
--- the event's own lootbox goes through the tycoon, not the normal opener
-local EVENT_LOOTBOX = "Flannel Gift"
-pcall(function() EVENT_LOOTBOX = require(RS.Library.Types.PumpkinTycoon.Buttons).COMPLETION_GIFT or EVENT_LOOTBOX end)
 -- Opens as many as the game will take per call: instant boxes go 500 at a
 -- time; boxes that land on the floor are tried big-to-small in the same
 -- pass (the only limit is free floor space), and the size that worked is
@@ -3379,7 +3538,8 @@ loop("lootboxes", 0.5, function()
     if type(bag) == "table" then
         for _, it in pairs(bag) do
             local id = type(it) == "table" and it.id
-            if type(id) == "string" and id ~= EVENT_LOOTBOX and not id:find("Locked") then wantIds[id] = true end
+            -- Squishy Trading boxes are the store's stock for sale, never open them
+            if type(id) == "string" and not id:find("Locked") and not id:find("^MysteryStore Box") then wantIds[id] = true end
         end
     end
     if not next(wantIds) then
@@ -3390,7 +3550,7 @@ loop("lootboxes", 0.5, function()
         local id = itemId(item)
         local okD, dir = false, nil
         if id and wantIds[id] then okD, dir = pcall(function() return item:Directory() end) end
-        if id and id ~= EVENT_LOOTBOX and okD and type(dir) == "table" and dirGet("Lootboxes", id) and not id:find("Locked") and not dir.IsCardPack then
+        if id and okD and type(dir) == "table" and dirGet("Lootboxes", id) and not id:find("Locked") and not id:find("^MysteryStore Box") and not dir.IsCardPack then
             local have = tonumber(item:GetAmount()) or 0
             if have > 0 then
                 kinds += 1
@@ -3417,33 +3577,6 @@ loop("lootboxes", 0.5, function()
         setStatus("lootboxes", ("Opened %d box%s  ·  %s this session"):format(opened, opened == 1 and "" or "es", commas(S.counts.lootboxes)))
     elseif kinds == 0 then
         setStatus("lootboxes", ("Nothing left to open  ·  %s this session"):format(commas(S.counts.lootboxes)))
-    end
-end)
--- EVENT LOOTBOX: Flannel Gifts (Patch Coins and boosts), opened through the
--- tycoon's own opener, which refuses calls that come too fast
-loop("eventlootbox", 1.5, function()
-    local okG, Gift = pcall(function() return require(RS.Library.Client.PumpkinTycoonCmds.Gift) end)
-    if not okG then return setStatus("eventlootbox", "Only works with the Pumpkin Tycoon event") end
-    local item
-    for _, it in pairs(inventoryItems(true)) do
-        if itemId(it) == EVENT_LOOTBOX then item = it break end
-    end
-    local have = item and tonumber(item:GetAmount()) or 0
-    if have <= 0 then return setStatus("eventlootbox", ("No %ss left  ·  %s opened this session"):format(EVENT_LOOTBOX, commas(S.counts.eventlootbox or 0))) end
-    local amt = math.min(have, S.eventLootCap or 50)
-    local ok, a, b = pcall(Gift.Open, item, amt)
-    if ok and a then
-        S.counts.eventlootbox = (S.counts.eventlootbox or 0) + amt
-        S.eventLootCap = math.min(200, amt + 10)
-        setStatus("eventlootbox", ("Opened %d %s%s  ·  %s this session"):format(amt, EVENT_LOOTBOX, amt == 1 and "" or "s", commas(S.counts.eventlootbox)))
-    else
-        local why = tostring(ok and b or a)
-        if why:lower():find("fast") then
-            setStatus("eventlootbox", "Waiting a moment (the tycoon limits how fast gifts open)")
-        else
-            S.eventLootCap = math.max(1, math.floor(amt / 2))
-            setStatus("eventlootbox", "Open refused: " .. why)
-        end
     end
 end)
 do
@@ -3896,351 +4029,6 @@ loop("vending", 20, function()
     setStatus("vending", ("Bought from %d machine%s  ·  %s"):format(bought, bought == 1 and "" or "s", os.date("%H:%M")))
 end)
 
--- TYCOON WILD PETS ---------------------------------------------------------
--- Wild pets roam the island with a catch chance each. The server only takes
--- a throw from right next to the pet's spawn spot (phys.At), so a hop goes
--- there under the teleport lock, then chains to other good pets close by
--- before coming home. Ultra nets (x5) are only ever spent on huges and
--- above; a missed huge keeps getting nets until it is caught or leaves.
-local function itemCount(id)
-    local n = 0
-    for _, item in pairs(inventoryItems()) do
-        if itemId(item) == id then n += (item:GetAmount() or 0) end
-    end
-    return n
-end
--- WILD HUGE ALERTS: a toast (and a Discord ping if the webhook is on) the
--- moment a huge or rarer wild pet spawns on your island, caught or not
-do
-    local announced = {}
-    loop("wildalerts", 3, function()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return setStatus("wildalerts", "Only works inside the Pumpkin Tycoon") end
-        local saved = {}
-        pcall(function() saved = plot:Save(m.Types.VAR.Wild) or {} end)
-        local live, seenNow = 0, {}
-        for slot, w in pairs(saved) do
-            if type(w) == "table" and w.P then
-                local d = Chances.petInfo(w.P)
-                local tag = d and (d.gargantuan and "GARGANTUAN" or (d.titanic and "TITANIC" or (d.huge and "HUGE"))) or nil
-                if tag then
-                    live += 1
-                    local key = tostring(slot) .. ":" .. tostring(w.P) .. ":" .. tostring(w.S or "")
-                    seenNow[key] = true
-                    if not announced[key] then
-                        announced[key] = true
-                        local chance = tonumber(w.C) and (" at %d%%"):format(w.C * 100) or ""
-                        UI.toast("WILD " .. tag, ("%s spawned on your island%s"):format(tostring(w.P), chance), THEME.gold)
-                        if S.on.webhook then
-                            task.spawn(Webhook.send, { tag = tag, name = tostring(w.P), title = "WILD " .. tag .. " SPAWNED!",
-                                desc = ("A wild **%s** just spawned on **%s**'s island%s"):format(tostring(w.P), LocalPlayer.Name, chance) })
-                        end
-                    end
-                end
-            end
-        end
-        for key in pairs(announced) do if not seenNow[key] then announced[key] = nil end end
-        setStatus("wildalerts", live > 0 and ("%d huge-or-better wild pet%s on your island right now"):format(live, live == 1 and "" or "s")
-            or "Watching your island's wild spawns")
-    end)
-end
-local WildStats = { caught = 0, missed = 0, huges = 0, throws = 0, byPet = {}, lastThrow = 0 }
-env.__PS99HUB_WILD = WildStats
-do
-    local WildUtil
-    pcall(function() WildUtil = require(RS.Library.Util.PumpkinTycoonWild) end)
-    local function throwCooldown()
-        local ok, s = pcall(function() return WildUtil.ThrowSeconds() end)
-        return (ok and tonumber(s) or 3) + 0.15
-    end
-    local function netMult(net)
-        local ok, m = pcall(function() return WildUtil.NetMultiplier(net) end)
-        if ok and tonumber(m) then return tonumber(m) end
-        return net == "Ultra Pet Net" and 5 or 1
-    end
-    local function hugeTier(petId)
-        local d = Chances.petInfo(petId or "")
-        return d and (d.huge or d.titanic or d.gargantuan) and true or false
-    end
-
-    -- Remember each spawned pet object after its first throw so a miss is
-    -- not repeatedly targeted on later scans. A new spawn gets a new object.
-    local attemptedPets = {}
-
-    -- How rare a wild pet is: gargantuan > titanic > huge first, then its
-    -- tier in the event roster (Rung: Gourd Toad 1 ... Maple Angelus 11),
-    -- then the zone it spawned in (higher area = higher egg), then rainbow /
-    -- golden / shiny. Catch % plays no part.
-    local rungOf
-    local function rung(petId, m)
-        if not rungOf then
-            rungOf = {}
-            pcall(function()
-                for _, r in ipairs(m.Types.ROSTER or {}) do
-                    if type(r) == "table" and r.Pet then rungOf[r.Pet] = tonumber(r.Rung) or 0 end
-                end
-            end)
-        end
-        local base = tostring(petId or ""):gsub("^Huge ", ""):gsub("^Titanic ", ""):gsub("^Gargantuan ", "")
-        return rungOf[petId] or rungOf[base] or 0
-    end
-    local function bigTier(petId)
-        local id = tostring(petId or "")
-        local d = Chances.petInfo(id)
-        if id:find("^Gargantuan ") or (d and d.gargantuan) then return 3 end
-        if id:find("^Titanic ") or (d and d.titanic) then return 2 end
-        if id:find("^Huge ") or (d and d.huge) then return 1 end
-        return 0
-    end
-    local function rank(entry, zone, m)
-        local variant = (entry.R and 3 or (entry.G and 2 or 0)) + (entry.S and 1 or 0)
-        return bigTier(entry.P), rung(entry.P, m), tonumber(zone) or 0, variant
-    end
-    local function better(a, b)
-        if a.tier ~= b.tier then return a.tier > b.tier end
-        if a.rung ~= b.rung then return a.rung > b.rung end
-        if a.zone ~= b.zone then return a.zone > b.zone end
-        if a.variantScore ~= b.variantScore then return a.variantScore > b.variantScore end
-        if a.new ~= b.new then return a.new end
-        return tostring(a.pet) < tostring(b.pet)
-    end
-    WildStats.rank, WildStats.better = rank, better
-
-    local function candidates(Wild, plot, m, nets, ultras, attempted, zoneOf)
-        local caughtIds = {}
-        pcall(function() caughtIds = plot:Save("CaughtIds") or {} end)
-        local all = Wild.All() or {}
-        for phys in pairs(attempted) do
-            local stillSpawned = false
-            for _, current in pairs(all) do
-                if current == phys then stillSpawned = true break end
-            end
-            if not stillSpawned then attempted[phys] = nil end
-        end
-        local list = {}
-        for slot, phys in pairs(all) do
-            if type(phys) == "table" and phys.At and not attempted[phys] and not phys.Catching and not phys.AttemptingCatch and not phys.SoldOut then
-                local entry = type(phys.Entry) == "table" and phys.Entry or {}
-                local tier, petRung, zone, variantScore = rank(entry, zoneOf[tostring(slot)], m)
-                local net
-                if tier > 0 and ultras > 0 and S.on.wildultrahuge ~= false then net = "Ultra Pet Net"
-                elseif nets > 0 then net = "Pet Net" end
-                if net then
-                    list[#list + 1] = {
-                        slot = slot, phys = phys, net = net, pet = entry.P or "?",
-                        chance = math.min(1, (tonumber(phys.CatchChance) or 0) * netMult(net)),
-                        huge = tier > 0, tier = tier, rung = petRung, zone = zone, variantScore = variantScore,
-                        variant = (entry.S and "Shiny " or "") .. (entry.R and "Rainbow " or (entry.G and "Golden " or "")),
-                        new = S.on.wildnew ~= false and not caughtIds[entry.P],
-                    }
-                end
-            end
-        end
-        table.sort(list, better)
-        return list
-    end
-
-    local function throwAt(plot, m, root, c)
-        local function try(offset)
-            root.CFrame = CFrame.new(c.phys.At + offset)
-            task.wait(0.25)
-            return { pcall(function() return plot:Invoke(m.Types.NET.CatchWild, c.slot, c.net) end) }
-        end
-        local r = try(Vector3.new(3, 3, 0))
-        if r[1] and r[2] ~= true and tostring(r[3]):find("closer") then r = try(Vector3.new(0, 3, 0)) end
-        WildStats.lastThrow = os.clock()
-        if not (r[1] and r[2] == true) then return nil, tostring(r[3] or r[2]) end
-        local outcome = type(r[4]) == "table" and (r[4].outcome or r[4].Outcome) or nil
-        return tostring(outcome):lower() == "caught", nil
-    end
-
-    loop("wildcatch", 0.5, function()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return setStatus("wildcatch", "Only works inside the Pumpkin Tycoon") end
-        local okW, Wild = pcall(m.Cmds.Feature, "Wild")
-        if not (okW and Wild) then return setStatus("wildcatch", "Wild pets unlock with part 2 of the tycoon") end
-        -- a turkey is up and Auto Turkey Boss will fight it: don't catch now
-        if S.turkeyFight or (S.on.turkeyboss and F.turkeyUp and F.turkeyUp()) then
-            return setStatus("wildcatch", "Waiting - the Turkey is being fought")
-        end
-        local cooldown = throwCooldown()
-        if os.clock() - WildStats.lastThrow < cooldown then return end
-        local nets, ultras = itemCount("Pet Net"), itemCount("Ultra Pet Net")
-        if nets + ultras == 0 then
-            if S.on.tycoonautonets then return setStatus("wildcatch", "Out of nets  ·  waiting for the tycoon to restock") end
-            return setStatus("wildcatch", "Out of Pet Nets  ·  turn on Auto Buy Nets")
-        end
-        -- every spawn on your island, straight from its save (loaded or not)
-        local saved = {}
-        pcall(function() saved = plot:Save(m.Types.VAR.Wild) or {} end)
-        local loaded, zoneOf = {}, {}
-        for slot in pairs(Wild.All() or {}) do loaded[tostring(slot)] = true end
-        local rarest, scoutBest, scoutZone
-        for slot, w in pairs(saved) do
-            if type(w) == "table" and w.P then
-                zoneOf[tostring(slot)] = w.Z
-                local tier, petRung, zone, variant = rank(w, w.Z, m)
-                local info = { tier = tier, rung = petRung, zone = zone, variantScore = variant, new = false, pet = w.P }
-                if not rarest or better(info, rarest) then rarest = info end
-                -- the rarest spawn that hasn't streamed in yet gets scouted
-                if not loaded[tostring(slot)] and (not scoutBest or better(info, scoutBest)) then
-                    scoutBest, scoutZone = info, w.Z
-                end
-            end
-        end
-        local loadedBest = candidates(Wild, plot, m, nets, ultras, attemptedPets, zoneOf)[1]
-        if scoutBest and loadedBest and not better(scoutBest, loadedBest) then scoutZone = nil end
-        -- a rarer spawn that isn't streamed in yet: hop to its wild area so it loads
-        if scoutZone and os.clock() - (WildStats.lastScout or 0) > 8 then
-            WildStats.lastScout = os.clock()
-            local _, myModel = Tycoon.plot()
-            local area = myModel and myModel:FindFirstChild("WildAreas") and myModel.WildAreas:FindFirstChild("WildArea_" .. tostring(scoutZone))
-            if area then
-                withTeleport(function(root)
-                    root.CFrame = CFrame.new(area.Position + Vector3.new(0, 5, 0))
-                    task.wait(1.5)
-                end)
-            end
-        end
-        local list = candidates(Wild, plot, m, nets, ultras, attemptedPets, zoneOf)
-        local function describe(c) return ("%s%s (tier %s, zone %s)"):format(c.variant or "", tostring(c.pet), tostring(c.rung), tostring(c.zone)) end
-        if #list == 0 then
-            return setStatus("wildcatch", ("Every spawned pet has had its throw  ·  %d nets  ·  caught %d%s"):format(nets, WildStats.caught,
-                rarest and ("  ·  rarest out: %s"):format(tostring(rarest.pet)) or ""))
-        end
-        local lastText
-        withTeleport(function(root)
-            local thrown = 0
-            -- rarest first, one throw each, straight through the list
-            for _, c in ipairs(list) do
-                -- the turkey just spawned: stop catching right away
-                if thrown >= 12 or S.turkeyFight or not (S.on.wildcatch and alive()) then break end
-                if not (c.phys.Catching or c.phys.SoldOut or attemptedPets[c.phys]) then
-                    if thrown > 0 then
-                        local wait = cooldown - (os.clock() - WildStats.lastThrow)
-                        if wait > 0 then task.wait(wait) end
-                    end
-                    -- exactly one attempt per spawned pet, huges included
-                    attemptedPets[c.phys] = true
-                    local caught, err = throwAt(plot, m, root, c)
-                    thrown += 1
-                    WildStats.throws += 1
-                    if caught == nil then
-                        lastText = ("%s: %s"):format(describe(c), err)
-                    elseif caught then
-                        WildStats.caught += 1
-                        WildStats.byPet[c.pet] = (WildStats.byPet[c.pet] or 0) + 1
-                        if c.huge then
-                            WildStats.huges += 1
-                            UI.toast("HUGE CAUGHT!", c.variant .. c.pet, THEME.gold)
-                        else
-                            UI.toast("WILD PET CAUGHT", describe(c), THEME.good)
-                        end
-                        lastText = "Caught " .. describe(c)
-                    else
-                        WildStats.missed += 1
-                        lastText = "Missed " .. describe(c)
-                    end
-                end
-            end
-        end)
-        setStatus("wildcatch", ("%s  ·  caught %d / %d throws%s"):format(lastText or "Throwing", WildStats.caught, WildStats.throws,
-            WildStats.huges > 0 and ("  ·  %d HUGE"):format(WildStats.huges) or ""))
-    end)
-
-    -- AUTO CATCH HUGES (its own switch) ---------------------------------------
-    -- Turkey sightings are huge or better and spawn in a ring right around
-    -- you (also in the arena when a turkey goes down), so they're caught any
-    -- time - even mid-fight. Wild huges on your island are caught the moment
-    -- they spawn. One throw per pet, Ultra Net first.
-    function F.catchSighting()
-        local okT, Tk = pcall(function() return require(RS.Library.Client.PumpkinTycoonCmds.Turkey) end)
-        if not okT or not Tk.Sighting() then return nil end
-        local okU, cur = pcall(debug.getupvalue, Tk.Sighting, 1)
-        if not okU or type(cur) ~= "table" or typeof(cur.spot) ~= "Vector3" or cur.hubTried then return nil end
-        local petId = type(cur.entry) == "table" and tostring(cur.entry.P) or "a huge"
-        local ultras, nets = itemCount("Ultra Pet Net"), itemCount("Pet Net")
-        local net = ultras > 0 and "Ultra Pet Net" or (nets > 0 and "Pet Net") or nil
-        if not net then return false, petId .. " sighting is up - no nets left", petId end
-        cur.hubTried = true
-        local root = hrp()
-        if not root then return nil end
-        local back = root.CFrame
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.CFrame = CFrame.new(cur.spot + Vector3.new(0, 3, 0))
-        task.wait(0.35)
-        local ok, a, b = pcall(Tk.Throw, net)
-        task.wait(0.4)
-        root.CFrame = back
-        WildStats.throws += 1
-        local text = ("%s sighting: threw a%s %s%s"):format(petId, net == "Ultra Pet Net" and "n" or "", net,
-            (ok and b) and (" (" .. tostring(b) .. ")") or (not ok and (" - " .. tostring(a)) or ""))
-        UI.toast("HUGE SIGHTING", text, THEME.gold)
-        return ok and a ~= false, text, petId
-    end
-    loop("hugecatch", 0.5, function()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return setStatus("hugecatch", "Only works inside the Pumpkin Tycoon") end
-        local r, msg = F.catchSighting()
-        if r ~= nil then return setStatus("hugecatch", msg) end
-        if S.turkeyFight then return setStatus("hugecatch", "Watching for a huge+ sighting during the turkey fight") end
-        local okW, Wild = pcall(m.Cmds.Feature, "Wild")
-        if not (okW and Wild) then return setStatus("hugecatch", "Watching for huge+ sightings") end
-        if os.clock() - WildStats.lastThrow < throwCooldown() then return end
-        local nets, ultras = itemCount("Pet Net"), itemCount("Ultra Pet Net")
-        local saved = {}
-        pcall(function() saved = plot:Save(m.Types.VAR.Wild) or {} end)
-        local loaded, zoneOf = {}, {}
-        for slot in pairs(Wild.All() or {}) do loaded[tostring(slot)] = true end
-        local unloadedZone
-        for slot, w in pairs(saved) do
-            if type(w) == "table" and w.P then
-                zoneOf[tostring(slot)] = w.Z
-                if bigTier(w.P) > 0 and not loaded[tostring(slot)] then unloadedZone = unloadedZone or w.Z end
-            end
-        end
-        local huges = {}
-        for _, c in ipairs(candidates(Wild, plot, m, nets, ultras, attemptedPets, zoneOf)) do
-            if c.tier > 0 then huges[#huges + 1] = c end
-        end
-        if #huges == 0 then
-            -- a huge spawned somewhere that hasn't streamed in: go load it
-            if unloadedZone and os.clock() - (WildStats.lastHugeScout or 0) > 6 then
-                WildStats.lastHugeScout = os.clock()
-                local _, myModel = Tycoon.plot()
-                local area = myModel and myModel:FindFirstChild("WildAreas") and myModel.WildAreas:FindFirstChild("WildArea_" .. tostring(unloadedZone))
-                if area then withTeleport(function(root) root.CFrame = CFrame.new(area.Position + Vector3.new(0, 5, 0)) task.wait(1.2) end) end
-                return setStatus("hugecatch", "A huge+ spawned in zone " .. tostring(unloadedZone) .. " - loading it")
-            end
-            return setStatus("hugecatch", ("Watching for huges  ·  %d caught this session"):format(WildStats.huges))
-        end
-        local text
-        withTeleport(function(root)
-            for i, c in ipairs(huges) do
-                if S.turkeyFight then break end
-                if i > 1 then
-                    local wait = throwCooldown() - (os.clock() - WildStats.lastThrow)
-                    if wait > 0 then task.wait(wait) end
-                end
-                attemptedPets[c.phys] = true
-                local caught, err = throwAt(plot, m, root, c)
-                WildStats.throws += 1
-                if caught then
-                    WildStats.caught += 1
-                    WildStats.huges += 1
-                    text = ("Caught %s%s!"):format(c.variant, c.pet)
-                    UI.toast("HUGE CAUGHT!", c.variant .. c.pet, THEME.gold)
-                elseif caught == false then
-                    WildStats.missed += 1
-                    text = ("Missed %s%s (one throw per pet)"):format(c.variant, c.pet)
-                else
-                    text = ("%s: %s"):format(c.pet, tostring(err))
-                end
-            end
-        end)
-        setStatus("hugecatch", (text or "Throwing") .. ("  ·  %d huges caught"):format(WildStats.huges))
-    end)
-end
 -- EXTRA CLAIMS -------------------------------------------------------------
 loop("extraclaims", 30, function()
     local got = {}
@@ -4434,51 +4222,6 @@ loop("daycareenroll", 4, function()
         setStatus("daycareenroll", "Enroll refused: " .. tostring(b or a))
     end
 end)
--- TYCOON HOT COCOA -----------------------------------------------------------
--- Keeps the three cocoa boosts (coins, damage, island luck) topped up. They
--- cost Patch Coins per minute and the stand only sells to you in person.
-loop("cocoa", 8, function()
-    local plot, _, m = Tycoon.plot()
-    if not plot then return setStatus("cocoa", "Only works inside the Pumpkin Tycoon") end
-    local okC, CocoaUtil = pcall(function() return require(RS.Library.Util.PumpkinTycoonCocoa) end)
-    local okK, Cocoa = pcall(function() return require(RS.Library.Client.PumpkinTycoonCmds.Cocoa) end)
-    if not (okC and okK) then return end
-    local minutes = tonumber(Settings.values.cocoaMinutes) or 30
-    local need = {}
-    for _, offer in pairs(CocoaUtil.OFFERS) do
-        local okR, left = pcall(Cocoa.Remaining, offer.Id)
-        if okR and (tonumber(left) or 0) < 120 then need[#need + 1] = offer end
-    end
-    if #need == 0 then return setStatus("cocoa", "All three cocoa boosts are running") end
-    local stand
-    -- your own island only: other players' islands have a stand too
-    pcall(function()
-        local decor = m.Island.Decor(plot)
-        stand = decor and decor:FindFirstChild("PumpkinTycoonCocoaStand_Look", true)
-    end)
-    if not stand then return setStatus("cocoa", "Build the Hot Cocoa Stand first") end
-    local spot = stand:GetPivot().Position
-    local bought, reason = {}, nil
-    withTeleport(function(root)
-        root.CFrame = CFrame.new(spot + Vector3.new(0, 4, 8), spot)
-        task.wait(0.8)
-        for _, offer in ipairs(need) do
-            -- the stand has a short cooldown between sales: space them out, retry once
-            for _ = 1, 2 do
-                local ok, a, b = pcall(function() return plot:Invoke(CocoaUtil.VERB_BUY, offer.Id, minutes) end)
-                if ok and a == true then bought[#bought + 1] = offer.Axis break end
-                reason = b or a
-                task.wait(1.2)
-            end
-            task.wait(1.2)
-        end
-    end)
-    if #bought > 0 then
-        setStatus("cocoa", ("Bought %d min of %s cocoa"):format(minutes, table.concat(bought, ", ")))
-    else
-        setStatus("cocoa", "Cocoa refused: " .. tostring(reason))
-    end
-end)
 -- SEASON PASS ----------------------------------------------------------------
 -- Spends Season Tokens on the event pass. A tier opens once enough tokens have
 -- been spent, so it buys the cheapest open card until the huge's tier opens,
@@ -4579,424 +4322,6 @@ loop("eventpass", 15, function()
         setStatus("eventpass", "Buy refused: " .. tostring(ok and b or a))
     end
 end)
--- EVENT BOOSTS ---------------------------------------------------------------
--- Keeps a Patch Coin, Pumpkin Damage and Island Luck boost running from your
--- inventory. Only starts one when that kind has run out, best tier first, so
--- nothing gets wasted on top of a boost that is still going.
-loop("eventboosts", 6, function()
-    local okB, PB = pcall(function() return require(RS.Library.Util.PumpkinTycoonBoosts) end)
-    local okC, CC = pcall(function() return require(RS.Library.Client.ConsumableCmds) end)
-    if not (okB and okC) then return setStatus("eventboosts", "Event boosts aren't in this game version") end
-    local boosts = (save() or {}).Boosts or {}
-    local function left(axis)
-        local best = 0
-        for _, id in ipairs(PB.IDS[axis] or {}) do
-            for _, b in pairs(boosts[id] or {}) do
-                if type(b) == "table" then best = math.max(best, tonumber(b.remaining) or 0) end
-            end
-        end
-        return best
-    end
-    local items = inventoryItems(true)
-    local used, parts = {}, {}
-    for _, axis in ipairs(PB.AXES) do
-        local name = PB.ITEMS[axis]
-        local remain = left(axis)
-        if remain < 20 then
-            local pick, pickTier
-            for _, it in pairs(items) do
-                if itemId(it) == name then
-                    local okT, tier = pcall(function() return it:GetTier() end)
-                    tier = okT and tonumber(tier) or 1
-                    if (tonumber(it:GetAmount()) or 0) > 0 and (not pickTier or tier > pickTier) then pick, pickTier = it, tier end
-                end
-            end
-            if pick then
-                local ok, a, b = pcall(CC.Consume, pick, 1)
-                if ok and a then
-                    used[#used + 1] = ("%s %s"):format(name, ({ "I", "II", "III" })[pickTier] or tostring(pickTier))
-                    remain = 1
-                else
-                    parts[#parts + 1] = name .. ": " .. tostring(ok and b or a)
-                end
-                task.wait(0.4)
-            else
-                parts[#parts + 1] = "no " .. name
-            end
-        end
-        if remain >= 20 then
-            parts[#parts + 1] = ("%s %dm"):format(axis, math.floor(remain / 60))
-        end
-    end
-    if #used > 0 then
-        UI.toast("BOOSTS", "Started " .. table.concat(used, ", "), THEME.good)
-        invAt = 0
-    end
-    setStatus("eventboosts", (#used > 0 and ("Started " .. table.concat(used, ", ") .. "  ·  ") or "") .. table.concat(parts, "  ·  "))
-end)
--- TURKEY SIGHTINGS state
-local Turkey = {}
-env.__PS99HUB_TURKEY = Turkey
--- TURKEY SIGHTINGS -----------------------------------------------------------
--- A rare wild pet (huge or better) that wanders on your island for a short
--- time. It's always worth an Ultra Net, so it gets one if you have any.
-loop("turkeysighting", 2, function()
-    if S.on.hugecatch then return setStatus("turkeysighting", "Handled by Auto Catch Huges") end
-    if S.turkeyFight or (S.on.turkeyboss and F.turkeyUp and F.turkeyUp()) then
-        return setStatus("turkeysighting", "Waiting - the Turkey is being fought")
-    end
-    local okT, Tk = pcall(function() return require(RS.Library.Client.PumpkinTycoonCmds.Turkey) end)
-    if not okT then return setStatus("turkeysighting", "Only works inside the Pumpkin Tycoon") end
-    local expires = Tk.Sighting()
-    if not expires then
-        Turkey.sightTries = 0
-        return setStatus("turkeysighting", "No sighting on your island right now" .. (Turkey.lastSight and ("  ·  last: " .. Turkey.lastSight) or ""))
-    end
-    local okU, cur = pcall(debug.getupvalue, Tk.Sighting, 1)
-    if not okU or type(cur) ~= "table" or typeof(cur.spot) ~= "Vector3" then
-        return setStatus("turkeysighting", "Sighting up, but its spot isn't readable")
-    end
-    local petId = type(cur.entry) == "table" and tostring(cur.entry.P) or "?"
-    local nets = { pet = 0, ultra = 0 }
-    for _, it in pairs(inventoryItems(true)) do
-        local id = itemId(it)
-        if id == "Pet Net" then nets.pet += tonumber(it:GetAmount()) or 0 end
-        if id == "Ultra Pet Net" then nets.ultra += tonumber(it:GetAmount()) or 0 end
-    end
-    local net = nets.ultra > 0 and "Ultra Pet Net" or (nets.pet > 0 and "Pet Net") or nil
-    if not net then return setStatus("turkeysighting", petId .. " is out - no nets left to throw") end
-    if (Turkey.sightTries or 0) >= 6 then return setStatus("turkeysighting", petId .. ": gave up after 6 throws") end
-    local result, why
-    withTeleport(function(root)
-        root.CFrame = CFrame.new(cur.spot + Vector3.new(0, 3, 0))
-        task.wait(0.5)
-        local ok, a, b = pcall(Tk.Throw, net)
-        result, why = ok and a, ok and b or a
-        task.wait(0.8)
-    end)
-    Turkey.sightTries = (Turkey.sightTries or 0) + 1
-    if result then
-        Turkey.lastSight = ("%s (%s, %s)"):format(petId, net, tostring(why or "thrown"))
-        UI.toast("SIGHTING", ("Threw a %s at %s"):format(net, petId), THEME.gold)
-        setStatus("turkeysighting", "Threw " .. net .. " at " .. petId)
-    else
-        setStatus("turkeysighting", ("%s: %s"):format(petId, tostring(why)))
-    end
-end)
-
--- EVENT FOCUS: TURKEY BOSS + ORCHARD CHESTS -----------------------------------
--- When the turkey is up (and the island's cannon is built) the cannon flies
--- you to its arena, every pet goes on it until it's down, then you go back to
--- your farm spot. Orchard chests and hay piles on your island get the same
--- treatment. While this runs the zone farm and the event egg hatcher pause.
-local EventFocus = {}
-function EventFocus.find(match, myModel)
-    local suffix = myModel and ("_" .. myModel.Name)
-    local origin = myModel and myModel:GetPivot().Position
-    for _, b in ipairs(G.THINGS.Breakables:GetChildren()) do
-        local id = b:GetAttribute("BreakableID")
-        if type(id) == "string" and match(id) and b:IsA("Model") then
-            if not myModel then return b end
-            local area = tostring(b:GetAttribute("AreaID") or "")
-            local ok, pos = pcall(function() return b:GetPivot().Position end)
-            if area:sub(-#suffix) == suffix or (ok and (pos - origin).Magnitude < 350) then return b end
-        end
-    end
-    return nil
-end
-function F.turkeyUp()
-    return EventFocus.find(function(id) return id:find("The Turkey", 1, true) ~= nil end, nil) ~= nil
-end
-function EventFocus.fight(target, label, stand, key, refind)
-    local assigned = {}
-    S.eventFocus = label
-    local t0 = os.clock()
-    -- tap it as fast as the game allows: 8 taps a second, more with the
-    -- Swift Taps enchant (the game's own cap is 16)
-    local rate = 8
-    pcall(function()
-        local swift = require(RS.Library.Client.EnchantCmds).GetPower("Swift Taps")
-        if type(swift) == "number" and swift > 0 then rate = math.min(8 * (1 + swift / 100), 16) end
-    end)
-    local tapping = true
-    task.spawn(function()
-        local gap = 1 / rate
-        local nextTap = os.clock()
-        while tapping and alive() do
-            if target and target.Parent then
-                pcall(G.Network.UnreliableFire, "Breakables_PlayerDealDamage", target.Name)
-                S.counts.taps = (S.counts.taps or 0) + 1
-            end
-            nextTap += gap
-            local wait = nextTap - os.clock()
-            if wait > 0 then task.wait(wait) else nextTap = os.clock() task.wait() end
-        end
-    end)
-    -- the game sometimes destroys and re-creates the breakable's model; that
-    -- isn't the end of the fight, so look for it again and only stop once
-    -- it has really been gone for a few seconds
-    local missingSince
-    while S.on[key] and alive() and os.clock() - t0 < 900
-        and not (S.turkeyFight and key ~= "turkeyboss") do
-        if not (target and target.Parent) then
-            local again = refind and refind() or nil
-            if again then
-                target, missingSince = again, nil
-                table.clear(assigned)
-            else
-                missingSince = missingSince or os.clock()
-                if os.clock() - missingSince > 3 then break end
-            end
-        end
-        local root = hrp()
-        if root and (root.Position - stand.Position).Magnitude > 25 then
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = stand
-        end
-        if target and target.Parent then F.drivePets(assigned, { target }) end
-        task.wait(0.15)
-    end
-    tapping = false
-    S.eventFocus = nil
-end
-function EventFocus.goBack(back)
-    local root = hrp()
-    if back and root then
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.CFrame = back
-    end
-    -- the farms remember which pet was on which block: start them fresh
-    S.resetFarmPets = os.clock()
-    Tycoon.retarget = true
-end
--- run a fight on its own thread so it never holds a scheduler slot
-function EventFocus.start(target, label, stand, key, after, refind)
-    S.eventFocus = label
-    task.spawn(function()
-        local ok, err = pcall(EventFocus.fight, target, label, stand, key, refind)
-        S.eventFocus = nil
-        if not ok then setStatus(key, "Fight stopped: " .. tostring(err):sub(1, 60)) end
-        pcall(after)
-    end)
-end
--- ENCHANT LOADOUTS ------------------------------------------------------------
--- Turkey fight: 3 Strong Pets + 2 Tap Power. Farming: Lucky Eggs in every
--- slot. Always your highest tier (falls back a tier when you run out), and
--- it swaps the moment the turkey spawns or despawns.
-local Enchants = { lastApply = 0 }
-env.__PS99HUB_ENCHANTS = Enchants
-function Enchants.loadout(fighting, slots)
-    local want = fighting and { { "Strong Pets", 3 }, { "Tap Power", 2 } } or { { "Lucky Eggs", slots } }
-    local bag = ((save() or {}).Inventory or {}).Enchant or {}
-    local list, used = {}, 0
-    for _, w in ipairs(want) do
-        local stacks = {}
-        for uid, it in pairs(bag) do
-            if type(it) == "table" and it.id == w[1] then stacks[#stacks + 1] = { uid = uid, tier = tonumber(it.tn) or 1, amount = tonumber(it._am) or 1 } end
-        end
-        table.sort(stacks, function(a, b) return a.tier > b.tier end)
-        local need = math.min(w[2], slots - used)
-        for _, st in ipairs(stacks) do
-            while need > 0 and st.amount > 0 do
-                list[#list + 1] = { uid = st.uid, name = ("%s %s"):format(w[1], st.tier) }
-                st.amount -= 1
-                need -= 1
-                used += 1
-            end
-            if need == 0 then break end
-        end
-    end
-    return list
-end
-function Enchants.apply(fighting)
-    -- one swap at a time: two at once would fight over the same slots
-    if Enchants.busy then return false, "already swapping" end
-    Enchants.busy = true
-    local results = table.pack(pcall(Enchants.applyNow, fighting))
-    Enchants.busy = false
-    if not results[1] then return false, tostring(results[2]) end
-    return table.unpack(results, 2, results.n)
-end
-function Enchants.applyNow(fighting)
-    local EC = require(RS.Library.Client.EnchantCmds)
-    local okM, slots = pcall(EC.GetMaxEquippedEnchants)
-    slots = okM and tonumber(slots) or 5
-    local target = Enchants.loadout(fighting, slots)
-    if #target == 0 then return false, "no enchants for this loadout in your bag" end
-    -- already wearing exactly this set? leave it alone
-    local have, wantCount = {}, {}
-    for _, uid in pairs(EC.GetEquipped() or {}) do have[uid] = (have[uid] or 0) + 1 end
-    for _, t in ipairs(target) do wantCount[t.uid] = (wantCount[t.uid] or 0) + 1 end
-    local same = true
-    for uid, n in pairs(wantCount) do if have[uid] ~= n then same = false end end
-    for uid, n in pairs(have) do if wantCount[uid] ~= n then same = false end end
-    local names = {}
-    for _, t in ipairs(target) do names[#names + 1] = t.name end
-    if same then return true, table.concat(names, ", "), false end
-    local function count()
-        local n = 0
-        for _ in pairs(EC.GetEquipped() or {}) do n += 1 end
-        return n
-    end
-    -- the server drops requests sent too close together: clear slot by
-    -- slot and make sure they're really empty before equipping
-    -- slots shift after a clear, so always clear the highest slot that is
-    -- really filled right now and wait for it to go before the next one
-    for _ = 1, slots * 3 do
-        local before = count()
-        if before == 0 then break end
-        local top
-        for k in pairs(EC.GetEquipped() or {}) do
-            local n = tonumber(k)
-            if n and (not top or n > top) then top = n end
-        end
-        if not top then break end
-        pcall(EC.Unequip, top)
-        local t0 = os.clock()
-        while count() >= before and os.clock() - t0 < 1.5 do task.wait(0.1) end
-    end
-    -- then one at a time, waiting for each to land
-    for _, t in ipairs(target) do
-        for _ = 1, 3 do
-            local before = count()
-            pcall(EC.Equip, t.uid)
-            local t0 = os.clock()
-            while count() <= before and os.clock() - t0 < 1.5 do task.wait(0.1) end
-            if count() > before then break end
-        end
-    end
-    Enchants.lastApply = os.clock()
-    return true, table.concat(names, ", "), true
-end
-loop("enchantswap", 1, function()
-    if os.clock() - Enchants.lastApply < 3 then return end
-    local fighting = S.turkeyFight == true
-    local ok, a, b, changed = pcall(Enchants.apply, fighting)
-    if not ok then return setStatus("enchantswap", "Swap failed: " .. tostring(a):sub(1, 60)) end
-    if not a then
-        if b == "already swapping" then return end
-        return setStatus("enchantswap", tostring(b))
-    end
-    if changed then UI.toast("ENCHANTS", (fighting and "Turkey set: " or "Farm set: ") .. tostring(b), THEME.accent) end
-    setStatus("enchantswap", (fighting and "Turkey fight set  ·  " or "Farming set  ·  ") .. tostring(b))
-end)
-loop("turkeyboss", 0.5, function()
-    local plot, myModel, m = Tycoon.plot()
-    if not plot then return setStatus("turkeyboss", "Only works inside the Pumpkin Tycoon") end
-    local t = EventFocus.find(function(id) return id:find("The Turkey", 1, true) ~= nil end, nil)
-    if not t then
-        if S.turkeyFight and S.eventFocus ~= "the Turkey" then S.turkeyFight = false end
-        local okT, TU = pcall(function() return require(RS.Library.Util.PumpkinTycoonTurkey) end)
-        local left
-        if okT then
-            pcall(function()
-                local per, now = TU.Period(), workspace:GetServerTimeNow()
-                left = (TU.Window(now, per) + 1) * per - now
-            end)
-        end
-        return setStatus("turkeyboss", left and ("Next turkey in %d:%02d"):format(left // 60, math.floor(left % 60)) or "Waiting for the turkey")
-    end
-    -- the cannon already refused for this turkey: don't hold everything up
-    -- (retries every 20s so one bad launch doesn't skip the whole turkey)
-    if EventFocus.failedTurkey == t.Name and os.clock() - (EventFocus.failedAt or 0) < 20 then
-        S.turkeyFight = false
-        return
-    end
-    -- turkey is up: everything else stops until it's gone
-    local starting = not S.turkeyFight
-    S.turkeyFight = true
-    if starting and S.on.enchantswap and Enchants then pcall(Enchants.apply, true) end
-    if S.eventFocus then return end
-    local pos = t:GetPivot().Position
-    local root = hrp()
-    if not root then return end
-    local back = Tycoon.spot or root.CFrame
-    if (root.Position - pos).Magnitude > 250 then
-        -- straight teleport into the arena
-        root.AssemblyLinearVelocity = Vector3.zero
-        root.CFrame = CFrame.new(pos + Vector3.new(0, 5, 24), pos)
-        task.wait(1)
-    end
-    if hrp() and (hrp().Position - pos).Magnitude > 250 then
-        -- teleport got pulled back: your island's cannon (target "centre") flies you there instead
-        root = hrp()
-        -- there can be more than one "centre" pad (the zone 8 one stays unbuilt
-        -- until you buy it): only a built one launches
-        local pad, fallback
-        for _, d in ipairs(myModel:GetDescendants()) do
-            if d.Name == "CannonPad" and d:IsA("BasePart") and d:GetAttribute("Target") == "centre" then
-                if d:GetAttribute("TurkeyCannonBuilt") ~= false then pad = d break end
-                fallback = fallback or d
-            end
-        end
-        pad = pad or fallback
-        if pad then
-            root.AssemblyLinearVelocity = Vector3.zero
-            root.CFrame = CFrame.new(pad.Position + Vector3.new(0, 4, 0))
-            task.wait(0.6)
-        end
-        local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.Cannon, "centre") end)
-        local t1 = os.clock()
-        while os.clock() - t1 < 10 and hrp() and (hrp().Position - pos).Magnitude > 250 do task.wait(0.3) end
-        if not hrp() or (hrp().Position - pos).Magnitude > 250 then
-            local why = (ok and type(b) == "string" and b) or (not ok and tostring(a)) or nil
-            S.turkeyFight = false
-            EventFocus.failedTurkey = t.Name
-            EventFocus.failedAt = os.clock()
-            EventFocus.goBack(back)
-            return setStatus("turkeyboss", "Cannon didn't launch: " .. tostring(why or "build the island's cannon (Zone8_Cannon button) first"))
-        end
-    end
-    setStatus("turkeyboss", "Fighting the Turkey with every pet")
-    UI.toast("TURKEY", "Flying to the turkey fight", THEME.gold)
-    local function findTurkey()
-        return EventFocus.find(function(id) return id:find("The Turkey", 1, true) ~= nil end, nil)
-    end
-    EventFocus.start(t, "the Turkey", CFrame.new(pos + Vector3.new(0, 5, 24), pos), "turkeyboss", function()
-        -- still up and still wanted: stay in the arena, the next tick picks it up again
-        if S.on.turkeyboss and findTurkey() then return end
-        -- a huge+ sighting can spawn right where the turkey went down: wait
-        -- for it before leaving the arena
-        if S.on.hugecatch and F.catchSighting then
-            setStatus("turkeyboss", "Turkey down - checking for a huge+ spawn")
-            local t1 = os.clock()
-            while os.clock() - t1 < 8 and alive() do
-                local r, msg = F.catchSighting()
-                if r ~= nil then
-                    setStatus("hugecatch", msg)
-                    task.wait(1)
-                    break
-                end
-                task.wait(0.25)
-            end
-        end
-        S.turkeyFight = false
-        if S.on.enchantswap and Enchants then pcall(Enchants.apply, false) end
-        EventFocus.goBack(back)
-        S.counts.turkeys = (S.counts.turkeys or 0) + 1
-        setStatus("turkeyboss", ("Turkey fight done  ·  %d this session  ·  back to farming"):format(S.counts.turkeys))
-    end, findTurkey)
-end)
-loop("orchardchests", 2, function()
-    local plot, myModel = Tycoon.plot()
-    if not plot then return setStatus("orchardchests", "Only works inside the Pumpkin Tycoon") end
-    if S.eventFocus then return end
-    local c = EventFocus.find(function(id) return id:find("Orchard Chest", 1, true) ~= nil or id:find("Hay Pile", 1, true) ~= nil end, myModel)
-    if not c then
-        return setStatus("orchardchests", ("Watching your island  ·  %d broken this session"):format(S.counts.orchard or 0))
-    end
-    local root = hrp()
-    if not root then return end
-    local back = Tycoon.spot or root.CFrame
-    local name = tostring(c:GetAttribute("BreakableID")):gsub(" %(Pumpkin Tycoon%)", "")
-    local pos = c:GetPivot().Position
-    setStatus("orchardchests", "Breaking a " .. name)
-    EventFocus.start(c, "a " .. name, CFrame.new(pos + Vector3.new(0, 5, 14), pos), "orchardchests", function()
-        EventFocus.goBack(back)
-        S.counts.orchard = (S.counts.orchard or 0) + 1
-        UI.toast("ORCHARD", name .. " broken", THEME.good)
-    end)
-end)
 -- AUTO RANK QUESTS -----------------------------------------------------------
 -- Reads the four rank quests from your save, decides how to finish each one
 -- and does it. Anything that can be done from anywhere (potions, fruit, gold
@@ -5090,7 +4415,7 @@ do
         local z = bestZone()
         local name = zoneLabel(z)
         if not name then return false end
-        -- same as the tycoon: the point of the area's floor closest to its
+        -- the point of the area's floor closest to its
         -- egg, a few studs in from the edge, facing the egg
         local slab = areaSlab(z)
         local root = hrp()
@@ -5312,8 +4637,8 @@ do
     end
     -- collected from breakables, gifts and lootboxes: farm + open everything
     local function farmFor(goal, extra)
-        if Tycoon.plot() then
-            if S.on.tycoonfarm then return "Farming the tycoon (main-world drops count here only in the main world)" end
+        if S.on.mstfarm and MStore.plot() then
+            return "Farming your store (main-world drops count here only in the main world)"
         end
         if not inInstance() then want("farm") end
         want("giftbags")
@@ -5535,7 +4860,7 @@ end
 loop("areafarm", 1, function()
     if inInstance() or not G.ZoneCmds then
         S.areaFarmZone = nil
-        return setStatus("areafarm", "Main world only - on the event island use Tycoon Zone Farm")
+        return setStatus("areafarm", "Main world only - in the Squishy store use Store Farm")
     end
     local bought, why = F.buyNextZones("areafarm")
     local z = Quest.bestZone and Quest.bestZone()
@@ -5592,179 +4917,6 @@ do
             task.wait(1)
         end
         if OrbMod then OrbMod.DefaultPickupDistance = original end
-    end)
-end
-
--- LAST AREA EGG ----------------------------------------------------------------
--- Separate from Auto Hatch: waits until your island reaches its LAST area
--- (Golden Ridge), then hatches only that area's egg - never any other egg.
--- Same speed tricks as Auto Hatch (server-cooldown pacing, no animation).
-do
-    local running = false
-    local function lastEgg()
-        local plot, _, m = Tycoon.plot()
-        if not plot then return nil, "Join the Pumpkin Tycoon to use this" end
-        local zones = m.Types.ZONES
-        local last = zones[#zones]
-        local idx = Tycoon.bestZone()
-        if not idx or idx < #zones then
-            return nil, ("Waiting for the last area (%s)  ·  you're on area %s of %d"):format(tostring(last.DisplayName), tostring(idx or "?"), #zones)
-        end
-        local egg
-        pcall(function()
-            for _, e in pairs(G.CustomEggsCmds.All()) do if e._id == last.Egg then egg = e break end end
-        end)
-        if not egg then return nil, last.Egg .. " isn't loaded yet" end
-        return egg, last
-    end
-    function F.startLastHatch()
-        if running then return end
-        running = true
-        task.spawn(function()
-            local hatched = 0
-            while S.on.lasthatch and alive() do
-                if S.eventFocus or S.turkeyFight then
-                    setStatus("lasthatch", "Paused while breaking " .. (S.eventFocus or "the Turkey"))
-                    task.wait(0.5)
-                elseif S.on.hatch then
-                    S.lastHatching = false
-                    setStatus("lasthatch", "Auto Hatch is on and already hatching - this waits")
-                    task.wait(1)
-                else
-                    local egg, info = lastEgg()
-                    if not egg then
-                        S.lastHatching = false
-                        setStatus("lasthatch", info)
-                        task.wait(2)
-                    else
-                        S.lastHatching = true
-                        local dir = egg._dir or dirGet("Eggs", egg._id)
-                        local max = egg._maxEggCount or select(2, pcall(G.EggCmds.GetMaxHatch, dir)) or 1
-                        local amount = tonumber(max) or 1
-                        local price = dir and (dir.overrideCost or dir.cost)
-                        if dir and dir.currency and type(price) == "number" and price > 0 then
-                            local okC, have = pcall(G.CurrencyCmds.Get, dir.currency)
-                            if okC and type(have) == "number" then amount = math.min(amount, math.floor(have / price)) end
-                        end
-                        amount = math.max(0, math.floor(amount / (S.lastShrink or 1)))
-                        if amount < 1 then
-                            setStatus("lasthatch", ("Saving Patch Coins for %s"):format(egg._id))
-                            task.wait(1)
-                        else
-                            local okD, cooldown = pcall(G.EggCmds.ComputeDebounce)
-                            cooldown = okD and tonumber(cooldown) or 2.5
-                            S.lastLead = S.lastLead or 0.35
-                            local readyAt = (S.lastHatchAt or 0) + cooldown - S.lastLead
-                            while os.clock() < readyAt and S.on.lasthatch do task.wait(0.02) end
-                            local tries, done = 0, false
-                            while not done and S.on.lasthatch and alive() do
-                                tries += 1
-                                if G.Variables.OpeningEgg < 1 then G.Variables.OpeningEgg = 1 end
-                                local sentAt = os.clock()
-                                local okH, success, err = pcall(G.Network.Invoke, "CustomEggs_Hatch", egg._uid, amount)
-                                if okH and success then
-                                    S.lastHatchAt = sentAt + (os.clock() - sentAt) / 2
-                                    S.lastShrink = 1
-                                    hatched += amount
-                                    S.eggs += amount
-                                    if tries == 1 then S.lastLead = math.min(cooldown * 0.9, S.lastLead + 0.04)
-                                    elseif tries > 4 then S.lastLead = math.max(0, S.lastLead - 0.04) end
-                                    setStatus("lasthatch", ("Hatching %s  ·  %d per hatch  ·  %s this session"):format(egg._id, amount, commas(hatched)))
-                                    done = true
-                                else
-                                    local raw = tostring(okH and (err or success) or success)
-                                    if raw:lower():find("enough") or raw:lower():find("coins") or raw:lower():find("afford") then
-                                        S.lastShrink = math.min((S.lastShrink or 1) * 2, 64)
-                                        done = true
-                                    elseif tries >= 70 then
-                                        setStatus("lasthatch", egg._id .. ": " .. raw:sub(1, 60))
-                                        done = true
-                                    else
-                                        task.wait(0.06)
-                                    end
-                                end
-                            end
-                        end
-                    end
-                end
-            end
-            S.lastHatching = false
-            if not S.on.hatch then pcall(function() G.Variables.OpeningEgg = 0 end) end
-            running = false
-        end)
-    end
-end
-
--- TYCOON REBIRTH -------------------------------------------------------------------
--- Rebirths the island when it's 100% built, but only while a rebirth still
--- raises Huge or Titanic odds (the game says "maxed" once it doesn't).
-local TycoonRebirth = {}
-do
-    local function mods()
-        local ok, m = pcall(function()
-            return {
-                R = require(RS.Library.Client.PumpkinTycoonCmds.Rebirth),
-                PT = require(RS.Library.Types.PumpkinTycoon),
-                PTB = require(RS.Library.Util.PumpkinTycoonButtons),
-                B = require(RS.Library.Types.PumpkinTycoon.Buttons),
-            }
-        end)
-        return ok and m or nil
-    end
-    -- what the next rebirth gives, straight from the game's own texts
-    function TycoonRebirth.info()
-        local plot = Tycoon.plot()
-        local m = mods()
-        if not (plot and m) then return nil end
-        local n = select(2, pcall(m.R.Rebirths, plot)) or 0
-        local okR, rows = pcall(m.R.RowTexts, n)
-        local state
-        pcall(function() state = plot:Save(m.PT.VAR.Buttons) end)
-        local okP, have, need, frac = pcall(m.PTB.RebirthProgress, state)
-        local huge = okR and rows.huge or "?"
-        local titanic = okR and rows.titanic or "?"
-        local maxed = tostring(huge):find("maxed") ~= nil and tostring(titanic):find("maxed") ~= nil
-        return {
-            rebirths = n, rows = okR and rows or {}, maxed = maxed,
-            ready = select(2, pcall(m.PTB.RebirthReady, state)) == true,
-            progress = okP and frac or 0, have = okP and have or 0, need = okP and need or 0,
-            plot = plot, m = m,
-        }
-    end
-    loop("tycoonrebirth", 3, function()
-        local info = TycoonRebirth.info()
-        if not info then return setStatus("tycoonrebirth", "Join the Pumpkin Tycoon to use this") end
-        if info.maxed then
-            return setStatus("tycoonrebirth", ("Huge and Titanic odds are maxed at rebirth %d  ·  not rebirthing"):format(info.rebirths))
-        end
-        if not info.ready then
-            return setStatus("tycoonrebirth", ("Island %d%% built (%d/%d)  ·  rebirths at 100%%"):format(math.floor(info.progress * 100), info.have, info.need))
-        end
-        local plot, m = info.plot, info.m
-        local function try() return pcall(function() return plot:Invoke(m.B.VERB_REBIRTH) end) end
-        local okC, ok, reason = try()
-        if not (okC and ok) then
-            -- some servers want you at the rebirth shrine: hop there and back
-            local _, model = Tycoon.plot()
-            local shrine = model and model:FindFirstChild(m.PT.REBIRTH_SHRINE, true)
-            if shrine then
-                withTeleport(function(root)
-                    local pos = shrine:GetPivot().Position
-                    root.CFrame = CFrame.new(pos + Vector3.new(0, 4, 8), pos)
-                    task.wait(0.8)
-                    okC, ok, reason = try()
-                end)
-            end
-        end
-        if okC and ok then
-            UI.toast("TYCOON REBIRTH", ("Rebirth %d done - next: %s"):format(info.rebirths + 1, tostring(info.rows.huge)), THEME.gold)
-            setStatus("tycoonrebirth", ("Rebirthed to %d"):format(info.rebirths + 1))
-            -- the island starts over: farm and pets go back to the first area
-            Tycoon.retarget = true
-            Tycoon.moveToNewArea = true
-        else
-            setStatus("tycoonrebirth", "Rebirth refused: " .. tostring(reason or ok))
-        end
     end)
 end
 
@@ -5867,11 +5019,13 @@ do
         local quests = {}
         for _, p in ipairs(Quest.plans or {}) do quests[#quests + 1] = ("%s: %s/%s"):format(p.title, commas(p.progress), commas(p.amount)) end
         if #quests > 0 then fields[#fields + 1] = { name = "Rank quests", value = table.concat(quests, "\n"):sub(1, 1000), inline = false } end
-        local plot, _, m = Tycoon.plot()
+        local plot, _, m = MStore.plot()
         if plot then
-            local coins = Tycoon.coins(m)
+            local coins = MStore.coins(m)
             startCoins = startCoins or coins
-            fields[#fields + 1] = { name = "Tycoon", value = ("%s coins  ·  %d bought  ·  wild caught %d"):format(short(coins), S.counts.tycoon, WildStats.caught), inline = false }
+            local filled, cap = MStore.booth(plot, m)
+            fields[#fields + 1] = { name = "Squishy store", value = ("level %d  ·  %s coins  ·  booth %d/%d  ·  %d bought  ·  %s merged"):format(MStore.level(plot),
+                short(coins), filled, cap, S.counts.mstore or 0, commas(S.counts.mstmerge or 0)), inline = false }
         end
         local httpRequest = (syn and syn.request) or (http and http.request) or http_request or request
         if not httpRequest then return false, "no http request function" end
@@ -5951,9 +5105,9 @@ do
     UI.status(s, "areafarm", "Off")
     UI.toggle(s, "ultimate", "Auto Ultimate", "Fires your equipped ultimate whenever it is charged in a zone", false)
     UI.status(s, "ultimate", "Off")
-    -- live overview of everything the event runs on
-    s = UI.section(eventTab, "Event overview", THEME.gold)
+    s = UI.section(eventTab, "Squishy Trading", Color3.fromRGB(255, 120, 200))
     do
+        -- live store panel
         s.n += 1
         local panel = UI.new("Frame", { LayoutOrder = s.n, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
             BackgroundColor3 = THEME.panel, BackgroundTransparency = 0.55, ZIndex = 4 }, s.frame)
@@ -5961,10 +5115,10 @@ do
         UI.glassAdd(panel)
         UI.pad(panel, 16, 12, 8, 8)
         UI.new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
-        local ROWS = { "coins", "tokens", "season", "nets", "turkey", "island" }
+        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush" }
         local lines = {}
         for i, key in ipairs(ROWS) do
-            local l = UI.label(panel, { text = "", size = 12, sz = UDim2.new(1, 0, 0, 16), z = 5, rich = true })
+            local l = UI.label(panel, { text = "", size = 11, sz = UDim2.new(1, 0, 0, 15), z = 5, rich = true })
             l.LayoutOrder = i
             lines[key] = l
         end
@@ -5975,135 +5129,68 @@ do
             while alive() do
                 if eventTab.page.Visible and UI.win.Visible then
                     pcall(function()
-                        local plot, _, m = Tycoon.plot()
+                        local plot, _, m = MStore.plot()
                         if not plot then
-                            row("coins", "Pumpkin Tycoon", "join the event to see your numbers")
+                            row("coins", "Squishy Trading", "join the event to see your store")
                             for _, k in ipairs(ROWS) do if k ~= "coins" then lines[k].Text = "" end end
                             return
                         end
-                        row("coins", "Patch Coins", short(Tycoon.coins(m) or 0))
-                        local okT, tokens = pcall(m.UpgradesClient.Tokens)
-                        row("tokens", "Pumpkin Tokens", commas(okT and tonumber(tokens) or 0))
-                        local p = Pass.plan and Pass.plan()
-                        row("season", "Season Tokens", p and ("%d  ·  %s"):format(p.stars, p.huge and not p.huge.open and "huge tier still locked" or (p.huge and "saving for the huge" or "huge bought")) or "-", p and p.huge ~= nil)
-                        row("nets", "Nets", ("%d Pet Nets  ·  %d Ultra Pet Nets"):format(itemCount("Pet Net"), itemCount("Ultra Pet Net")))
-                        local turkeyUp = EventFocus.find(function(id) return id:find("The Turkey", 1, true) ~= nil end, nil)
-                        local left
+                        local coins = MStore.coins(m)
+                        row("coins", "Store Coins", short(coins))
+                        local level, nxt, price = MStore.nextLevel(plot, m)
+                        row("level", "Store", nxt and ("level %d  ·  level %d at %s%s"):format(level, nxt, price and short(price) or "locked",
+                            price and coins >= price and " (can buy)" or "") or ("level %d  ·  fully built"):format(level), price ~= nil and coins >= price)
+                        local filled, cap = MStore.booth(plot, m)
+                        row("booth", "Booth", ("%d / %d slots"):format(filled, cap), filled < cap)
+                        local counts = MStore.boxCounts(m)
+                        local parts = {}
+                        for i = 1, m.Boxes.Count() do parts[#parts + 1] = ("%s %s"):format(commas(counts[i] or 0), (m.Boxes.Box(i).Name:gsub(" Box$", ""))) end
+                        row("boxes", "Boxes", table.concat(parts, "  ·  "))
+                        local ups = {}
+                        for _, track in ipairs(m.Upgrades.TRACKS) do
+                            local okM, max = pcall(m.Upgrades.MaxTier, track)
+                            ups[#ups + 1] = ("%s %d/%s"):format(track:gsub("(%l)(%u)", "%1 %2"), MStore.upgradeTier(m, track), okM and tostring(max) or "?")
+                        end
+                        row("upgrades", "Upgrades", table.concat(ups, "  ·  "))
+                        local rushText = "-"
                         pcall(function()
-                            local TU = require(RS.Library.Util.PumpkinTycoonTurkey)
-                            local per, now = TU.Period(), workspace:GetServerTimeNow()
-                            left = (TU.Window(now, per) + 1) * per - now
+                            local st = require(RS.Library.Util.MysteryStoreRush).State()
+                            if st.active then
+                                rushText = ("RUSH ON  ·  %ds left"):format(math.floor(tonumber(st.left) or 0))
+                            else
+                                local nextIn = require(RS.Library.Client.MysteryStoreCmds.Rush).NextIn(st)
+                                rushText = nextIn and ("next in %d:%02d"):format(nextIn // 60, math.floor(nextIn % 60)) or "not scheduled"
+                            end
                         end)
-                        row("turkey", "Turkey", turkeyUp and "UP NOW" or (left and ("next in %d:%02d"):format(left // 60, math.floor(left % 60)) or "-"), turkeyUp ~= nil)
-                        local info = TycoonRebirth.info()
-                        local nextBuy = tostring(S.status.tycoon or ""):match("^Next: (.+)$")
-                        local built = tostring(S.status.tycoonrebirth or ""):match("Island [%d%.]+%% built")
-                        row("island", "Island", ("rebirth %s%s%s"):format(info and tostring(info.rebirths) or "?",
-                            info and info.maxed and " (huge/titanic maxed)" or "",
-                            built and ("  ·  " .. built) or (nextBuy and ("  ·  next: " .. nextBuy) or "")))
+                        row("rush", "Customer Rush", rushText, rushText:find("RUSH") ~= nil)
                     end)
                 end
                 task.wait(2)
             end
         end)
     end
-    s = UI.section(eventTab, "Pumpkin Tycoon", Color3.fromRGB(255, 150, 70))
-    UI.toggle(s, "tycoon", "Auto Buy Tycoon", "Buys the cheapest affordable button first, all the way through", false, function(on)
-        if on and Tycoon.plot() and UI.handles.tycoonfarm then UI.handles.tycoonfarm.set(true, true) end
+    UI.toggle(s, "mstfarm", "Store Farm", "Pets break every box crate and coin pile in your store, lootbags collected", false, function(on)
+        if on then MStore.startFarm() end
     end)
-    UI.status(s, "tycoon", "Off")
-    UI.toggle(s, "tycoonfarm", "Tycoon Zone Farm", "Farms your highest tycoon zone, moves up when a new one opens", false, function(on)
-        if on then Tycoon.startFarm() end
-    end)
-    UI.status(s, "tycoonfarm", "Off")
-    UI.toggle(s, "tycoonupgrades", "Auto Token Upgrades", "Spends Pumpkin Tokens: Faster Spawns first, then coins and spawn luck", false)
-    UI.status(s, "tycoonupgrades", "Off")
-    UI.toggle(s, "tycoonrebirth", "Auto Rebirth Tycoon", "Rebirths at 100% only while Huge / Titanic odds still go up", false)
-    UI.status(s, "tycoonrebirth", "Off")
-    do
-        -- live "next rebirth gives" panel under the switch
-        s.n += 1
-        local panel = UI.new("Frame", { LayoutOrder = s.n, Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
-            BackgroundColor3 = THEME.panel, BackgroundTransparency = 0.55, ZIndex = 4 }, s.frame)
-        UI.corner(panel, 10)
-        UI.glassAdd(panel)
-        UI.pad(panel, 16, 12, 8, 8)
-        UI.new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
-        local head = UI.label(panel, { text = "NEXT REBIRTH", font = Enum.Font.GothamBold, size = 11, colour = THEME.gold, sz = UDim2.new(1, 0, 0, 16), z = 5 })
-        head.LayoutOrder = 0
-        local ORDER = { { "huge", "Huge Luck" }, { "titanic", "Titanic Luck" }, { "coins", "Patch Coins" }, { "net", "Pet Net Luck" }, { "turkey", "Turkey Damage" }, { "gift", "Flannel Gifts" } }
-        local lines = {}
-        for i, row in ipairs(ORDER) do
-            local l = UI.label(panel, { text = "", size = 11, sz = UDim2.new(1, 0, 0, 15), z = 5, rich = true })
-            l.LayoutOrder = i
-            lines[row[1]] = l
-        end
-        task.spawn(function()
-            while alive() do
-                if eventTab.page.Visible and UI.win.Visible then
-                    local info = TycoonRebirth.info()
-                    if info then
-                        head.Text = ("NEXT REBIRTH  ·  you're on rebirth %d%s"):format(info.rebirths, info.maxed and "  ·  Huge/Titanic maxed" or "")
-                        for _, row in ipairs(ORDER) do
-                            local text = info.rows[row[1]] or "-"
-                            local colour = tostring(text):find("maxed") and "#9a8a94" or ((row[1] == "huge" or row[1] == "titanic") and "#ffd33d" or "#ffeef4")
-                            lines[row[1]].Text = ('<font color="#cea0b6">%s:</font>  <font color="%s">%s</font>'):format(row[2], colour, tostring(text))
-                        end
-                    else
-                        head.Text = "NEXT REBIRTH  ·  join the Pumpkin Tycoon to see it"
-                        for _, l in pairs(lines) do l.Text = "" end
-                    end
-                end
-                task.wait(3)
-            end
-        end)
-    end
+    UI.status(s, "mstfarm", "Off")
+    UI.toggle(s, "mstpark", "Stand On Stock Pad", "While Store Farm runs you're kept on the pad, so the booth refills nonstop", true)
+    UI.toggle(s, "mststock", "Auto Restock Booth", "Booth has a gap: hops onto the Stock Pad until it's full, then back to your spot", false)
+    UI.status(s, "mststock", "Off")
+    UI.toggle(s, "mstlevel", "Auto Store Levels", "Buys the next store level the moment you have the coins", false)
+    UI.status(s, "mstlevel", "Off")
+    UI.toggle(s, "mstupgrades", "Auto Store Upgrades", "Cheapest upgrade first (slots, pad speed, customers, coins, drops) - saves for the next level", false)
+    UI.status(s, "mstupgrades", "Off")
+    UI.toggle(s, "mstcombine", "Auto Merge Boxes", "Merges boxes into the next tier, keeping a stock of each tier back", false)
+    UI.status(s, "mstcombine", "Off")
+    UI.slider(s, "mstCombineTo", "Merge up to tier (3 = Epic, 5 = Mythical)", 2, 5, 3, 1)
+    UI.slider(s, "mstKeepBoxes", "Boxes to keep of each tier", 0, 500, 40, 10)
+    UI.toggle(s, "mstdecor", "Auto Place Decor", "Your best decor goes on the plinths (more rare customers), weaker pieces swapped out", false)
+    UI.status(s, "mstdecor", "Off")
+    UI.toggle(s, "mstboosts", "Auto Store Boosts", "Keeps a Customer Rarity and a Box Drops boost running from your bag, best tier first", false)
+    UI.status(s, "mstboosts", "Off")
+    UI.toggle(s, "mstgift", "Auto Open Squishy Gifts", "Opens the event's gift boxes as they come in (store boxes are never opened)", false)
+    UI.status(s, "mstgift", "Off")
 
-    s = UI.section(eventTab, "Boss & chests", Color3.fromRGB(230, 120, 70))
-    UI.toggle(s, "turkeyboss", "Auto Turkey Boss", "While the turkey is up only the turkey is fought (everything else waits), then all of it resumes", false, function(on)
-        if not on then S.turkeyFight = false end
-    end)
-    UI.status(s, "turkeyboss", "Off")
-    UI.toggle(s, "enchantswap", "Auto Enchant Swap", "Turkey up: 3 Strong Pets + 2 Tap Power. Farming: all Lucky Eggs. Highest tiers, swaps automatically", true)
-    UI.status(s, "enchantswap", "Off")
-    UI.toggle(s, "orchardchests", "Auto Orchard Chests & Hay Piles", "Breaks them with every pet the moment one spawns on your island, then back to farming", false)
-    UI.status(s, "orchardchests", "Off")
-    s = UI.section(eventTab, "Event egg", THEME.gold)
-    UI.toggle(s, "lasthatch", "Hatch Last Area Egg Only", "Waits for your island's last area, then hatches only that egg (separate from Auto Hatch)", false, function(on)
-        if on then F.startLastHatch() end
-    end)
-    UI.status(s, "lasthatch", "Off")
-    s = UI.section(eventTab, "Wild pets & sightings", Color3.fromRGB(255, 170, 90))
-    UI.toggle(s, "hugecatch", "Auto Catch Huges", "Huge+ wild spawns and sightings the moment they appear - also right after a turkey fight. Separate from wild catch", true)
-    UI.status(s, "hugecatch", "Off")
-    UI.toggle(s, "turkeysighting", "Auto Catch Turkey Sightings", "Throws a net at the rare huge+ sighting on your island (Ultra first)", false)
-    UI.status(s, "turkeysighting", "Off")
-    UI.toggle(s, "wildalerts", "Wild Huge Alerts", "Toast (and a Discord ping if the webhook is on) when a huge+ wild pet spawns on your island", true)
-    UI.status(s, "wildalerts", "Off")
-    UI.toggle(s, "wildcatch", "Auto Catch Wild Pets", "Huges first, then the highest-tier pet from the highest area - one throw per pet", false)
-    UI.status(s, "wildcatch", "Off")
-    UI.toggle(s, "wildultrahuge", "Ultra Nets On Huges", "Ultra nets (x5) are used on huges and above only, never on normal pets", true)
-    UI.toggle(s, "wildnew", "Prefer Pets Not Caught Yet", "Breaks ties toward pets missing from your collection", true)
-    UI.toggle(s, "tycoonautonets", "Auto Buy Nets", "Turns on the tycoon's own net restock (uses Patch Coins)", false, function(on)
-        local plot, _, m = Tycoon.plot()
-        if plot then
-            local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.SetAutoNets, on) end)
-            setStatus("tycoonautonets", (ok and a) and (on and "Tycoon is restocking nets for you" or "Net restock off") or ("Refused: " .. tostring(b or a)))
-        else
-            setStatus("tycoonautonets", "Join the tycoon to switch this")
-        end
-    end)
-    UI.status(s, "tycoonautonets", "Off")
-    s = UI.section(eventTab, "Event boosts & loot", THEME.good)
-    UI.toggle(s, "cocoa", "Auto Hot Cocoa", "Keeps the coins, damage and luck cocoa boosts topped up", false)
-    UI.status(s, "cocoa", "Off")
-    UI.slider(s, "cocoaMinutes", "Cocoa minutes per top-up", 10, 120, 30, 10)
-    UI.toggle(s, "eventboosts", "Auto Event Boosts", "Starts a Patch Coin / Damage / Island Luck boost from your bag when one runs out, best tier first", false)
-    UI.status(s, "eventboosts", "Off")
-    UI.toggle(s, "eventlootbox", "Auto Open Flannel Gifts", "The event's own lootbox (Patch Coins and boosts) - separate from Auto Open Lootboxes", false)
-    UI.status(s, "eventlootbox", "Off")
-    UI.toggle(s, "turkeys", "Auto Hidden Turkeys", "Event turkeys, claimed as they stream in near you", true)
-    UI.status(s, "turkeys", "")
     s = UI.section(eventTab, "Season pass", THEME.gold)
     UI.toggle(s, "eventpass", "Auto Season Pass", "Spends Season Tokens: opens the huge's tier, saves for the huge, then buys the rest", false)
     UI.status(s, "eventpass", "Off")
@@ -6326,7 +5413,7 @@ do
     UI.textbox(s, "webhookUrl", "Webhook URL", "https://discord.com/api/webhooks/...", true)
     UI.toggle(s, "webhookping", "Ping Me", "Pings only the Discord user ID below", false)
     UI.textbox(s, "webhookPingId", "Your Discord user ID", "e.g. 123456789012345678 (Developer Mode > Copy User ID)", false)
-    UI.toggle(s, "webhookreport", "Session Reports", "Posts eggs, huges, diamonds, quests and tycoon stats every N minutes", false)
+    UI.toggle(s, "webhookreport", "Session Reports", "Posts eggs, huges, diamonds, quests and store stats every N minutes", false)
     UI.status(s, "webhookreport", "Off")
     UI.slider(s, "reportMinutes", "Report every (minutes)", 10, 240, 60, 10)
     UI.button(s, "Send a session report now", function()
@@ -6719,7 +5806,7 @@ do
                     end
                     local el = os.clock() - S.hatchT0
                     if S.on.hatch and el > 5 then parts[#parts + 1] = commas((S.eggs - S.eggsAtStart) / el * 60) .. " eggs/min" end
-                    if S.on.tycoon and S.status.tycoon then parts[#parts + 1] = S.status.tycoon:gsub("%s+coins$", "") end
+                    if S.on.mstlevel and S.status.mstlevel then parts[#parts + 1] = S.status.mstlevel:gsub("%s+coins$", "") end
                     if Tracker.huges > 0 then parts[#parts + 1] = ('<font color="#ffd33d">%d huge%s</font>'):format(Tracker.huges, Tracker.huges == 1 and "" or "s") end
                     txt.Text = table.concat(parts, "   ·   ")
                     dot.BackgroundTransparency = (running > 0 and beat % 2 == 0) and 0.6 or 0
@@ -6829,15 +5916,15 @@ task.spawn(function()
         local gems = diamonds()
         gems0 = gems0 or gems
         local coinsNow
-        local plot, _, m = Tycoon.plot()
-        if plot then coinsNow = Tycoon.coins(m) coins0 = coins0 or coinsNow end
+        local plot, _, m = MStore.plot()
+        if plot then coinsNow = MStore.coins(m) coins0 = coins0 or coinsNow end
         local dg = gems - gems0
         local parts = {
             ("Diamonds %s%s"):format(dg >= 0 and "+" or "-", short(math.abs(dg))),
             ("Eggs %s"):format(commas(S.eggs)),
             ("Huges %d"):format(Tracker.huges),
         }
-        if coinsNow then parts[#parts + 1] = ("Tycoon coins %s"):format(short(coinsNow)) end
+        if coinsNow then parts[#parts + 1] = ("Store coins %s"):format(short(coinsNow)) end
         parts[#parts + 1] = ("Up %dm"):format(math.floor((os.clock() - t0) / 60))
         S.status.session = table.concat(parts, "  ·  ")
         S.on.session = true
