@@ -2062,7 +2062,7 @@ end)
 -- a boost running out or a zone unlock runs the matching features at once
 do
     local WAKE = {
-        Inventory = { "lootboxes", "mstgift", "mstdecor", "mstcombine", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "mstboosts", "daycareenroll" },
+        Inventory = { "lootboxes", "mstgift", "mstdecor", "mstcombine", "mstorder", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "mstboosts", "daycareenroll" },
         Boosts = { "mstboosts", "potions", "fruits" },
         UnlockedZones = { "zones", "rebirth", "autoquest" },
         Rebirths = { "zones", "autoquest", "equipslots" },
@@ -2701,6 +2701,8 @@ do
                 Pad = require(Lib.Client.MysteryStoreCmds.Pad),
                 EU = require(Lib.Client.EventUpgradeCmds),
                 Items = require(Lib.Items),
+                Merchant = require(Lib.Util.MysteryStoreMerchant),
+                MerchantUtil = require(Lib.Util.MerchantUtil),
             }
         end)
         if ok then M = m end
@@ -2711,6 +2713,24 @@ do
     -- cheapest first wins; on a tie the earlier one here goes first
     local UPGRADE_ORDER = { "BoothSlots", "PadSpeed", "CustomerFlow", "CoinYield", "BoxDrops" }
     local UPGRADE_NAMES = { BoothSlots = "Booth Slots", PadSpeed = "Pad Speed", CustomerFlow = "More Customers", CoinYield = "Coin Bonus", BoxDrops = "Box Drops" }
+    -- how many of each decor tier you already have, placed + spare in the bag
+    -- (there's only one piece per tier, so this is the whole picture)
+    function MStore.decorByTier(plot, m)
+        local okPl, placed = pcall(m.DecorUtil.Placed, plot)
+        placed = okPl and type(placed) == "table" and placed or {}
+        local have = {}
+        for tier = 1, #m.Decor.TIERS do
+            local id = m.Decor.BY_TIER[tier] and m.Decor.BY_TIER[tier][1]
+            local n = 0
+            if id then
+                for _, pid in pairs(placed) do if pid == id then n += 1 end end
+                local okF, list = pcall(function() return m.Items.Misc(id):FindAny() end)
+                for _, it in ipairs(okF and type(list) == "table" and list or {}) do n += tonumber(it:GetAmount()) or 0 end
+            end
+            have[tier] = n
+        end
+        return have, placed
+    end
 
     function MStore.plot()
         local m = mods()
@@ -2827,14 +2847,9 @@ do
         running = true
         task.spawn(function()
             local assigned, hits, lastTp = {}, 0, 0
-            local lootConn
-            local lootFolder = G.THINGS:FindFirstChild("Lootbags")
-            if lootFolder then
-                lootConn = lootFolder.ChildAdded:Connect(function(item)
-                    task.wait()
-                    pcall(G.Network.Fire, "Lootbags_Claim", { item.Name })
-                end)
-            end
+            -- Lootbags are picked up as Orbs by Auto Pickup Everything (the
+            -- "Lootbags_Claim" remote this used to fire no longer exists in the
+            -- game, so that call was a silent no-op on every store drop).
             while S.on.mstfarm and alive() do
                 local plot, model = MStore.plot()
                 if not plot then
@@ -2868,7 +2883,6 @@ do
                     end
                 end
             end
-            if lootConn then lootConn:Disconnect() end
             F.releasePets()
             running = false
         end)
@@ -3053,6 +3067,137 @@ do
         end
     end)
 
+    -- RUSH CELEBRITY ORDERS: a workspace-wide timed "Celebrity Order" asks
+    -- for a few box tiers (MysteryStoreOrder.Basket); the booth only serves it
+    -- from boxes you already own, so sitting on zero of a wanted tier means
+    -- missing out even though Auto Merge is running. This forces 1 set through
+    -- each tier up to the highest one missing - ignoring the normal "keep"
+    -- reserve, since this only needs a single box to land, not a stockpile.
+    loop("mstorder", 3, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstorder", "Join Squishy Trading to use this") end
+        local okOrder, OrderMod = pcall(function() return require(RS.Library.Util.MysteryStoreOrder) end)
+        if not okOrder then return setStatus("mstorder", "Celebrity Orders aren't in this game version") end
+        local st = OrderMod.State()
+        if not (st.active and tonumber(st.id) and st.id > 0) then
+            return setStatus("mstorder", "No Celebrity Order right now")
+        end
+        local basket = OrderMod.Basket(st.id)
+        if type(basket) ~= "table" or #basket == 0 then return setStatus("mstorder", "Order basket unreadable") end
+        local wantedSet, missingTop = {}, 0
+        for _, tier in ipairs(basket) do
+            tier = math.clamp(math.floor(tier), 1, m.Boxes.Count())
+            if not wantedSet[tier] then
+                wantedSet[tier] = true
+                local have = MStore.boxStack(m, tier)
+                if have <= 0 then missingTop = math.max(missingTop, tier) end
+            end
+        end
+        local basketText = OrderMod.BasketText(basket)
+        if missingTop == 0 then
+            return setStatus("mstorder", ("Wants %s - already in stock  ·  %ds left"):format(basketText, math.floor(st.left)))
+        end
+        local made = {}
+        for tier = 1, missingTop - 1 do
+            if not S.on.mstorder then break end
+            local ratio = tonumber(select(2, pcall(m.Combine.Ratio, tier))) or 0
+            local have, stack = MStore.boxStack(m, tier)
+            if ratio > 0 and stack and have >= ratio then
+                local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.CombineBoxes, stack:GetUID(), 1) end)
+                if ok and a == true then
+                    S.counts.mstorder = (S.counts.mstorder or 0) + 1
+                    made[#made + 1] = m.Boxes.Box(tier + 1).Name
+                    task.wait(0.5)
+                else
+                    setStatus("mstorder", ("Wants %s - merge refused: %s"):format(basketText, tostring(b or a)))
+                    return
+                end
+            end
+        end
+        if #made > 0 and MStore.boxStack(m, missingTop) > 0 then
+            setStatus("mstorder", ("Rushed a %s for the order  ·  %ds left  ·  %s rushed this session"):format(
+                made[#made], math.floor(st.left), commas(S.counts.mstorder or 0)))
+        else
+            setStatus("mstorder", ("Wants %s - not enough low-tier boxes to merge up yet  ·  %ds left"):format(basketText, math.floor(st.left)))
+        end
+    end)
+
+    -- AUTO BUY DECOR: buys from the Decor Merchant whatever tier your store
+    -- still lacks enough of to cover every plinth, best tier in stock first.
+    -- The merchant's offer list only lives inside the game's own already-
+    -- running Merchants script (the generic Merchant_GetOffers remote only
+    -- answers that script, not a fresh call from here), so this reads it
+    -- straight off that script's own "buySlot" closure instead. Coins are
+    -- never spent below what Auto Store Levels needs for its next level.
+    local merchantFn
+    loop("mstmerchant", 5, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstmerchant", "Join Squishy Trading to use this") end
+        if not merchantFn then
+            local ok, fn = pcall(filtergc, "function", { Name = "buySlot" }, true)
+            merchantFn = ok and fn or nil
+        end
+        if not merchantFn then return setStatus("mstmerchant", "Couldn't find the merchant's offer list yet") end
+        local okU, all = pcall(debug.getupvalue, merchantFn, 1)
+        local entry = okU and type(all) == "table" and all[m.Merchant.MERCHANT]
+        if not entry or type(entry.Offers) ~= "table" then
+            return setStatus("mstmerchant", "No decor merchant offers loaded yet - visit any merchant once")
+        end
+        local okR, respect = pcall(m.MerchantUtil.RespectLevelFromExperience, ((save() or {}).MerchantExperience or {})[m.Merchant.MERCHANT] or 0)
+        respect = okR and respect or 1
+        local okN, plinths = pcall(m.DecorUtil.Count, plot)
+        plinths = okN and tonumber(plinths) or 0
+        local have = MStore.decorByTier(plot, m)
+        local function haveAtOrAbove(tier)
+            local sum = 0
+            for t = tier, #m.Decor.TIERS do sum += (have[t] or 0) end
+            return sum
+        end
+        local coins = MStore.coins(m)
+        local _, _, levelPrice = MStore.nextLevel(plot, m)
+        local reserve = (S.on.mstlevel and levelPrice) or 0
+        local offers = {}
+        for slot, o in pairs(entry.Offers) do
+            local id = o.ItemData and o.ItemData.data and o.ItemData.data.id
+            local piece = id and m.Decor.Piece(id)
+            local priceData = o.PriceData and o.PriceData.data
+            local price = priceData and tonumber(priceData._am)
+            if piece and price and (o.Respect or 0) <= respect and (o.Stock or 0) > 0 then
+                offers[#offers + 1] = { slot = tonumber(slot), id = id, tier = tonumber(piece.Tier) or 0, price = price, name = piece.DisplayName }
+            end
+        end
+        table.sort(offers, function(a, b) return a.tier > b.tier end)
+        local bought = {}
+        for _, o in ipairs(offers) do
+            if plinths > 0 and haveAtOrAbove(o.tier) < plinths and coins - o.price >= reserve then
+                local ok, a, b = pcall(G.Network.Invoke, "Merchant_RequestPurchase", m.Merchant.MERCHANT, o.slot, false, entry.Seed)
+                if ok and a == true then
+                    coins -= o.price
+                    have[o.tier] = (have[o.tier] or 0) + 1
+                    bought[#bought + 1] = ("%s for %s"):format(o.name, short(o.price))
+                    F.kick("mstdecor")
+                    task.wait(0.4)
+                else
+                    setStatus("mstmerchant", ("%s refused: %s"):format(o.name, tostring(ok and (b or a) or a)))
+                    return
+                end
+            end
+        end
+        if #bought > 0 then
+            setStatus("mstmerchant", "Bought " .. table.concat(bought, ", "))
+            return
+        end
+        local best = offers[1]
+        if not best then
+            setStatus("mstmerchant", "Nothing in stock right now - the merchant refreshes every few minutes")
+        elseif plinths > 0 and haveAtOrAbove(best.tier) >= plinths then
+            setStatus("mstmerchant", "Already have enough top-tier decor for every plinth")
+        else
+            setStatus("mstmerchant", ("Saving for %s  ·  %s / %s coins%s"):format(best.name, short(coins), short(best.price),
+                reserve > 0 and "  ·  Store Level first" or ""))
+        end
+    end)
+
     -- AUTO DECOR: best decor you own onto your plinths (empty ones first,
     -- then swaps a weaker piece out for a better one)
     loop("mstdecor", 8, function()
@@ -3172,6 +3317,29 @@ do
         else
             S.mstGiftCap = math.max(1, math.floor(amt / 2))
             setStatus("mstgift", "Open refused: " .. tostring(ok and b or a))
+        end
+    end)
+
+    -- CUSTOMER RUSH ALERT: Rush is a short, valuable window (more customers,
+    -- faster booth turnover) - toast the moment one starts instead of making
+    -- you keep the Event tab open to notice it.
+    local sawRush = false
+    loop("mstrushalert", 5, function()
+        local okR, RushMod = pcall(function() return require(RS.Library.Util.MysteryStoreRush) end)
+        if not okR then return setStatus("mstrushalert", "Squishy Trading isn't in this game version") end
+        local okS, st = pcall(RushMod.State)
+        if not (okS and type(st) == "table") then return setStatus("mstrushalert", "Watching for the next Customer Rush") end
+        if st.active then
+            if not sawRush then
+                sawRush = true
+                UI.toast("CUSTOMER RUSH", "Squishy Trading customers are rushing the booth - keep it stocked!", THEME.gold)
+            end
+            setStatus("mstrushalert", ("RUSH ON  ·  %ds left"):format(math.floor(tonumber(st.left) or 0)))
+        else
+            sawRush = false
+            local okN, nextIn = pcall(function() return require(RS.Library.Client.MysteryStoreCmds.Rush).NextIn(st) end)
+            setStatus("mstrushalert", okN and nextIn and ("Watching  ·  next Rush in %d:%02d"):format(nextIn // 60, math.floor(nextIn % 60))
+                or "Watching for the next Customer Rush")
         end
     end)
 end
@@ -5115,7 +5283,7 @@ do
         UI.glassAdd(panel)
         UI.pad(panel, 16, 12, 8, 8)
         UI.new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
-        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush" }
+        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush", "order" }
         local lines = {}
         for i, key in ipairs(ROWS) do
             local l = UI.label(panel, { text = "", size = 11, sz = UDim2.new(1, 0, 0, 15), z = 5, rich = true })
@@ -5163,6 +5331,15 @@ do
                             end
                         end)
                         row("rush", "Customer Rush", rushText, rushText:find("RUSH") ~= nil)
+                        local orderText = "-"
+                        pcall(function()
+                            local OrderMod = require(RS.Library.Util.MysteryStoreOrder)
+                            local st2 = OrderMod.State()
+                            orderText = st2.active and st2.id > 0
+                                and ("wants %s  ·  %ds left"):format(OrderMod.BasketText(OrderMod.Basket(st2.id)), math.floor(st2.left))
+                                or "none right now"
+                        end)
+                        row("order", "Celebrity Order", orderText, orderText:find("wants") ~= nil)
                     end)
                 end
                 task.wait(2)
@@ -5184,12 +5361,18 @@ do
     UI.status(s, "mstcombine", "Off")
     UI.slider(s, "mstCombineTo", "Merge up to tier (3 = Epic, 5 = Mythical)", 2, 5, 3, 1)
     UI.slider(s, "mstKeepBoxes", "Boxes to keep of each tier", 0, 500, 40, 10)
+    UI.toggle(s, "mstorder", "Rush Celebrity Orders", "When a Celebrity Order wants a box tier you have none of, merges straight up to it (ignoring the keep reserve) so the booth can serve it", false)
+    UI.status(s, "mstorder", "Off")
+    UI.toggle(s, "mstmerchant", "Auto Buy Decor", "Buys decor from the Merchant for every plinth your store has, best tier in stock first (never below what Auto Store Levels needs)", false)
+    UI.status(s, "mstmerchant", "Off")
     UI.toggle(s, "mstdecor", "Auto Place Decor", "Your best decor goes on the plinths (more rare customers), weaker pieces swapped out", false)
     UI.status(s, "mstdecor", "Off")
     UI.toggle(s, "mstboosts", "Auto Store Boosts", "Keeps a Customer Rarity and a Box Drops boost running from your bag, best tier first", false)
     UI.status(s, "mstboosts", "Off")
     UI.toggle(s, "mstgift", "Auto Open Squishy Gifts", "Opens the event's gift boxes as they come in (store boxes are never opened)", false)
     UI.status(s, "mstgift", "Off")
+    UI.toggle(s, "mstrushalert", "Customer Rush Alerts", "Toasts the moment a Customer Rush starts in Squishy Trading", true)
+    UI.status(s, "mstrushalert", "Off")
 
     s = UI.section(eventTab, "Season pass", THEME.gold)
     UI.toggle(s, "eventpass", "Auto Season Pass", "Spends Season Tokens: opens the huge's tier, saves for the huge, then buys the rest", false)
