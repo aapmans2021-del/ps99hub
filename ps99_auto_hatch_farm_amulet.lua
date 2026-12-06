@@ -1055,7 +1055,8 @@ local S = {
     alive = true, on = {}, status = {}, eggs = 0, hatches = 0, perHatch = 0, t0 = os.clock(),
     hatchT0 = 0, eggsAtStart = 0, shrink = 1, target = "-",
     counts = { gifts = 0, relics = 0, presents = 0, balloons = 0, machines = 0, lootboxes = 0, fruits = 0,
-        potions = 0, golden = 0, rainbow = 0, zones = 0, keys = 0, mstore = 0 },
+        potions = 0, golden = 0, rainbow = 0, zones = 0, keys = 0, mstore = 0, mstbulk = 0, mstgumball = 0, mstrainbow = 0 },
+    rainbowOverride = false,
 }
 env.__PS99HUB_STATE = S
 local function alive() return S.alive end
@@ -2062,7 +2063,7 @@ end)
 -- a boost running out or a zone unlock runs the matching features at once
 do
     local WAKE = {
-        Inventory = { "lootboxes", "mstgift", "mstdecor", "mstcombine", "mstorder", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "mstboosts", "daycareenroll" },
+        Inventory = { "lootboxes", "mstgift", "mstdecor", "mstcombine", "mstorder", "mstbulk", "mstrainbow", "giftbags", "keys", "golden", "rainbow", "fruits", "potions", "toys", "mstboosts", "daycareenroll" },
         Boosts = { "mstboosts", "potions", "fruits" },
         UnlockedZones = { "zones", "rebirth", "autoquest" },
         Rebirths = { "zones", "autoquest", "equipslots" },
@@ -2488,6 +2489,11 @@ do
                     and (S.hasVip or not tostring(b:GetAttribute("BreakableID") or ""):find("VIP", 1, true))
             end
             while S.on.farm and alive() and breakFolder do
+                if S.rainbowOverride then
+                    setStatus("farm", "Paused — Rainbow Chests override active")
+                    task.wait(2)
+                    continue
+                end
                 while S.on.mstfarm and S.on.farm and alive() and MStore.plot and MStore.plot() do
                     setStatus("farm", "Paused - Squishy Store Farm is running")
                     task.wait(1)
@@ -2703,6 +2709,10 @@ do
                 Items = require(Lib.Items),
                 Merchant = require(Lib.Util.MysteryStoreMerchant),
                 MerchantUtil = require(Lib.Util.MerchantUtil),
+                Bulk = require(Lib.Util.MysteryStoreBulk),
+                Party = require(Lib.Util.MysteryStoreParty),
+                Rainbow = require(Lib.Util.MysteryStoreRainbow),
+                Gumball = require(Lib.Util.MysteryStoreGumball),
             }
         end)
         if ok then M = m end
@@ -2851,6 +2861,11 @@ do
             -- "Lootbags_Claim" remote this used to fire no longer exists in the
             -- game, so that call was a silent no-op on every store drop).
             while S.on.mstfarm and alive() do
+                if S.rainbowOverride then
+                    setStatus("mstfarm", "Paused — Rainbow Chests override active")
+                    task.wait(2)
+                    continue
+                end
                 local plot, model = MStore.plot()
                 if not plot then
                     setStatus("mstfarm", "Only works inside your Squishy Trading store")
@@ -3341,6 +3356,191 @@ do
             setStatus("mstrushalert", okN and nextIn and ("Watching  ·  next Rush in %d:%02d"):format(nextIn // 60, math.floor(nextIn % 60))
                 or "Watching for the next Customer Rush")
         end
+    end)
+
+    -- BULK BUYER: a periodic visitor who buys a specific box tier in bulk.
+    -- Opens every 30 min for 5 min; sells up to 25 boxes at once via
+    -- plot:Invoke("BK_Unload", ...). Only works while Bulk.Allowed() is
+    -- true (store level + proximity to the booth area).
+    loop("mstbulk", 5, function()
+        local plot, model, m = MStore.plot()
+        if not plot then return setStatus("mstbulk", "Join Squishy Trading to use this") end
+        local cur = m.Bulk.Current()
+        if not (type(cur) == "table" and cur.Open) then
+            local nextOpen = cur and tonumber(cur.Opens) or 0
+            local now = workspace:GetServerTimeNow()
+            local wait = math.max(0, nextOpen - now)
+            if wait > 0 then
+                return setStatus("mstbulk", ("Bulk Buyer closed  ·  opens in %d:%02d"):format(wait // 60, math.floor(wait % 60)))
+            end
+            return setStatus("mstbulk", "Bulk Buyer not open right now")
+        end
+        local wantedTier = tonumber(cur.Box) or 0
+        if wantedTier <= 0 then return setStatus("mstbulk", "Bulk Buyer wants nothing") end
+        local have, stack = MStore.boxStack(m, wantedTier)
+        local keep = math.max(0, math.floor(tonumber(Settings.values.mstKeepBoxes) or 40))
+        local sellable = math.max(0, have - keep)
+        if sellable <= 0 then
+            local closes = tonumber(cur.Closes) or 0
+            local left = math.max(0, closes - workspace:GetServerTimeNow())
+            return setStatus("mstbulk", ("Wants %s  ·  you have %d (keeping %d)  ·  %ds left"):format(
+                m.Boxes.Box(wantedTier) and m.Boxes.Box(wantedTier).Name or ("Tier " .. wantedTier), have, keep, math.floor(left)))
+        end
+        local batch = math.min(sellable, tonumber(m.Bulk.MaxStack()) or 25)
+        if stack then
+            local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.SellBulk, stack:GetUID(), batch) end)
+            if ok and a then
+                S.counts.mstbulk = (S.counts.mstbulk or 0) + batch
+                setStatus("mstbulk", ("Sold %d %s to Bulk Buyer  ·  %s sold this session"):format(
+                    batch, m.Boxes.Box(wantedTier).Name, commas(S.counts.mstbulk)))
+            else
+                setStatus("mstbulk", "Bulk sell refused: " .. tostring(ok and (b or a) or a))
+            end
+        end
+    end)
+
+    -- GUMBALL MACHINE: auto-crank the machine in the Rainbow area for
+    -- diamonds, potions and other pity rewards. Each crank costs store coins.
+    loop("mstgumball", 4, function()
+        local plot, _, m = MStore.plot()
+        if not plot then return setStatus("mstgumball", "Join Squishy Trading to use this") end
+        local rows = m.Gumball.CrankRows()
+        if type(rows) ~= "table" or #rows == 0 then
+            return setStatus("mstgumball", "Gumball Machine has no prizes right now")
+        end
+        local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.GumballCrank) end)
+        if ok and a then
+            S.counts.mstgumball = (S.counts.mstgumball or 0) + 1
+            local prize = type(b) == "string" and b or (type(a) == "string" and a or "something")
+            setStatus("mstgumball", ("Cranked #%d  ·  %s"):format(S.counts.mstgumball, prize))
+        elseif ok and type(a) == "string" and (a:lower():find("coin") or a:lower():find("afford")) then
+            setStatus("mstgumball", "Not enough Store Coins for a crank")
+        else
+            setStatus("mstgumball", "Crank refused: " .. tostring(ok and (b or a) or a))
+        end
+    end)
+
+    -- STREET PARTY ALERT: toasts the moment a Street Party starts, since
+    -- it offers variant multipliers and crowd bonuses for a short window
+    local sawParty = false
+    loop("mstpartyalert", 5, function()
+        local m = mods()
+        if not m then return setStatus("mstpartyalert", "Squishy Trading isn't in this game version") end
+        local okS, active = pcall(m.Party.Active)
+        if not okS then return setStatus("mstpartyalert", "Watching for the next Street Party") end
+        if active then
+            if not sawParty then
+                sawParty = true
+                UI.toast("STREET PARTY", "A Street Party just started in Squishy Trading - variant bonuses are live!", THEME.gold)
+            end
+            local st = m.Party.State()
+            local left = math.max(0, (tonumber(st.ends) or 0) - (tonumber(st.now) or os.clock()))
+            local pts = tonumber(st.points) or 0
+            local goal = tonumber(st.goal) or 0
+            setStatus("mstpartyalert", ("PARTY ON  ·  %d / %d points  ·  %ds left"):format(pts, goal, math.floor(left)))
+        else
+            sawParty = false
+            local cd = m.Party.CooldownSeconds()
+            setStatus("mstpartyalert", cd > 0 and ("Next Street Party in %d:%02d"):format(cd // 60, math.floor(cd % 60))
+                or "Watching for the next Street Party")
+        end
+    end)
+
+    -- RAINBOW CHEST ALERT: toasts when Rainbow Chests open (every 2 hours
+    -- for 45 min); you need Rainbow Tokens earned from the gumball machine
+    local sawRainbow = false
+    loop("mstrainbowalert", 10, function()
+        local m = mods()
+        if not m then return setStatus("mstrainbowalert", "Squishy Trading isn't in this game version") end
+        if not m.Rainbow.Enabled() then return setStatus("mstrainbowalert", "Rainbow Chests are disabled") end
+        local pub = m.Rainbow.Published()
+        if pub then
+            if not sawRainbow then
+                sawRainbow = true
+                UI.toast("RAINBOW CHESTS", "Rainbow Chests are open in Squishy Trading - spend your tokens!", Color3.fromRGB(255, 150, 220))
+            end
+            local endOpen = m.Rainbow.EndOpen()
+            setStatus("mstrainbowalert", ("RAINBOW OPEN  ·  %d tokens  ·  %s"):format(
+                tonumber(m.Rainbow.ChestTokens()) or 0, endOpen and "closing soon" or "open"))
+        else
+            sawRainbow = false
+            local period = m.Rainbow.PeriodSeconds()
+            setStatus("mstrainbowalert", ("Watching for Rainbow Chests  ·  %d tokens  ·  opens every %dm"):format(
+                tonumber(m.Rainbow.ChestTokens()) or 0, math.floor(period / 60)))
+        end
+    end)
+
+    -- AUTO RAINBOW CHESTS: when the Giant Rainbow opens, override farm loops,
+    -- teleport to the rainbow area and walk through every chest so pets break
+    -- them. Chests are breakables at known positions along a straight uphill
+    -- path (Z = -15580, X descending, Y rising). CHEST_REACH is 30 studs so
+    -- parking at each position for a few seconds lets pets clear them.
+    local RAINBOW_PAD_POS = Vector3.new(16030, 2004, -15204)
+    local RAINBOW_CHEST_POS = {
+        Vector3.new(15676, 2020, -15580),
+        Vector3.new(15552, 2036, -15580),
+        Vector3.new(15428, 2052, -15580),
+        Vector3.new(15303, 2068, -15580),
+        Vector3.new(15179, 2083, -15580),
+        Vector3.new(15055, 2099, -15580),
+        Vector3.new(14930, 2115, -15580),
+        Vector3.new(14806, 2131, -15580),
+        Vector3.new(14682, 2147, -15580),
+        Vector3.new(14557, 2162, -15580),
+    }
+    local RAINBOW_END_POS = Vector3.new(14467, 2162, -15580)
+    local rainbowRunning = false
+    loop("mstrainbow", 3, function()
+        local m = mods()
+        if not m then return setStatus("mstrainbow", "Squishy Trading isn't in this game version") end
+        if not m.Rainbow.Enabled() then return setStatus("mstrainbow", "Rainbow Chests are disabled") end
+        local pub = m.Rainbow.Published()
+        if not pub then
+            if S.rainbowOverride and not rainbowRunning then S.rainbowOverride = false end
+            local tokens = tonumber(m.Rainbow.ChestTokens()) or 0
+            local period = m.Rainbow.PeriodSeconds()
+            return setStatus("mstrainbow", ("Waiting for Rainbow  ·  %d tokens  ·  opens every %dm"):format(tokens, math.floor(period / 60)))
+        end
+        if rainbowRunning then return end
+        rainbowRunning = true
+        S.rainbowOverride = true
+        S.counts.mstrainbow = (S.counts.mstrainbow or 0) + 1
+        local run = S.counts.mstrainbow
+        UI.toast("AUTO RAINBOW", "Rainbow Chests detected — overriding other farms and heading to the rainbow!", Color3.fromRGB(255, 150, 220))
+        setStatus("mstrainbow", "Teleporting to the Rainbow Pad...")
+        task.spawn(function()
+            local ok = withTeleport(function(root)
+                root.Anchored = true
+                root.CFrame = CFrame.new(RAINBOW_PAD_POS)
+                task.wait(2)
+                while S.on.mstrainbow and alive() do
+                    local okPub, stillOpen = pcall(m.Rainbow.Published)
+                    if not (okPub and stillOpen) then break end
+                    for i, pos in ipairs(RAINBOW_CHEST_POS) do
+                        if not (S.on.mstrainbow and alive()) then break end
+                        local okP2, so2 = pcall(m.Rainbow.Published)
+                        if not (okP2 and so2) then break end
+                        setStatus("mstrainbow", ("Chest %d / 10  ·  run #%d  ·  pets attacking"):format(i, run))
+                        root.CFrame = CFrame.new(pos)
+                        root.Anchored = true
+                        task.wait(4)
+                    end
+                    if S.on.mstrainbow and alive() then
+                        setStatus("mstrainbow", ("End zone  ·  run #%d  ·  collecting rewards"):format(run))
+                        root.CFrame = CFrame.new(RAINBOW_END_POS)
+                        root.Anchored = true
+                        task.wait(3)
+                    end
+                    run += 1
+                end
+            end)
+            rainbowRunning = false
+            S.rainbowOverride = false
+            local okT, tokens = pcall(m.Rainbow.ChestTokens)
+            setStatus("mstrainbow", ok
+                and ("Rainbow closed  ·  %d runs  ·  %d tokens left  ·  farms resumed"):format(run - 1, okT and tonumber(tokens) or 0)
+                or ("Rainbow run failed  ·  farms resumed"))
+        end)
     end)
 end
 -- EQUIP BEST / ANTI AFK ----------------------------------------------
@@ -5026,6 +5226,7 @@ function AreaFarm.release()
     end
 end
 loop("areafarm", 1, function()
+    if S.rainbowOverride then return setStatus("areafarm", "Paused — Rainbow Chests override active") end
     if inInstance() or not G.ZoneCmds then
         S.areaFarmZone = nil
         return setStatus("areafarm", "Main world only - in the Squishy store use Store Farm")
@@ -5283,7 +5484,7 @@ do
         UI.glassAdd(panel)
         UI.pad(panel, 16, 12, 8, 8)
         UI.new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
-        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush", "order" }
+        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush", "order", "bulk", "party", "rainbow" }
         local lines = {}
         for i, key in ipairs(ROWS) do
             local l = UI.label(panel, { text = "", size = 11, sz = UDim2.new(1, 0, 0, 15), z = 5, rich = true })
@@ -5340,6 +5541,43 @@ do
                                 or "none right now"
                         end)
                         row("order", "Celebrity Order", orderText, orderText:find("wants") ~= nil)
+                        local bulkText = "-"
+                        pcall(function()
+                            local cur = m.Bulk.Current()
+                            if type(cur) == "table" and cur.Open then
+                                local tier = tonumber(cur.Box) or 0
+                                local name = tier > 0 and m.Boxes.Box(tier) and m.Boxes.Box(tier).Name or ("Tier " .. tier)
+                                local left = math.max(0, (tonumber(cur.Closes) or 0) - workspace:GetServerTimeNow())
+                                bulkText = ("wants %s  ·  %ds left"):format(name, math.floor(left))
+                            else
+                                local wait = cur and math.max(0, (tonumber(cur.Opens) or 0) - workspace:GetServerTimeNow()) or 0
+                                bulkText = wait > 0 and ("next in %d:%02d"):format(wait // 60, math.floor(wait % 60)) or "closed"
+                            end
+                        end)
+                        row("bulk", "Bulk Buyer", bulkText, bulkText:find("wants") ~= nil)
+                        local partyText = "-"
+                        pcall(function()
+                            if m.Party.Active() then
+                                local st3 = m.Party.State()
+                                partyText = ("ON  ·  %d / %d pts  ·  %ds"):format(st3.points or 0, st3.goal or 0,
+                                    math.floor(math.max(0, (st3.ends or 0) - (st3.now or 0))))
+                            else
+                                local cd = m.Party.CooldownSeconds()
+                                partyText = cd > 0 and ("in %d:%02d"):format(cd // 60, math.floor(cd % 60)) or "waiting"
+                            end
+                        end)
+                        row("party", "Street Party", partyText, partyText:find("ON") ~= nil)
+                        local rainbowText = "-"
+                        pcall(function()
+                            if m.Rainbow.Published() then
+                                local auto = S.rainbowOverride and "  ·  AUTO" or ""
+                                rainbowText = ("OPEN  ·  %d tokens%s"):format(tonumber(m.Rainbow.ChestTokens()) or 0, auto)
+                            else
+                                rainbowText = ("%d tokens  ·  every %dm"):format(
+                                    tonumber(m.Rainbow.ChestTokens()) or 0, math.floor(m.Rainbow.PeriodSeconds() / 60))
+                            end
+                        end)
+                        row("rainbow", "Rainbow Chests", rainbowText, rainbowText:find("OPEN") ~= nil)
                     end)
                 end
                 task.wait(2)
@@ -5359,7 +5597,7 @@ do
     UI.status(s, "mstupgrades", "Off")
     UI.toggle(s, "mstcombine", "Auto Merge Boxes", "Merges boxes into the next tier, keeping a stock of each tier back", false)
     UI.status(s, "mstcombine", "Off")
-    UI.slider(s, "mstCombineTo", "Merge up to tier (3 = Epic, 5 = Mythical)", 2, 5, 3, 1)
+    UI.slider(s, "mstCombineTo", "Merge up to tier (5 = Mythical, 9 = Celestial)", 2, 9, 5, 1)
     UI.slider(s, "mstKeepBoxes", "Boxes to keep of each tier", 0, 500, 40, 10)
     UI.toggle(s, "mstorder", "Rush Celebrity Orders", "When a Celebrity Order wants a box tier you have none of, merges straight up to it (ignoring the keep reserve) so the booth can serve it", false)
     UI.status(s, "mstorder", "Off")
@@ -5373,6 +5611,16 @@ do
     UI.status(s, "mstgift", "Off")
     UI.toggle(s, "mstrushalert", "Customer Rush Alerts", "Toasts the moment a Customer Rush starts in Squishy Trading", true)
     UI.status(s, "mstrushalert", "Off")
+    UI.toggle(s, "mstbulk", "Auto Bulk Buyer", "Sells boxes to the Bulk Buyer when they visit (every 30 min for 5 min), respects the keep-boxes reserve", false)
+    UI.status(s, "mstbulk", "Off")
+    UI.toggle(s, "mstgumball", "Auto Gumball Machine", "Cranks the Gumball Machine in the Rainbow area for diamonds and potions (costs Store Coins)", false)
+    UI.status(s, "mstgumball", "Off")
+    UI.toggle(s, "mstpartyalert", "Street Party Alerts", "Toasts when a Street Party starts (variant bonuses and crowd scoring)", true)
+    UI.status(s, "mstpartyalert", "Off")
+    UI.toggle(s, "mstrainbowalert", "Rainbow Chest Alerts", "Toasts when Rainbow Chests open (every 2 hours for 45 min)", true)
+    UI.status(s, "mstrainbowalert", "Off")
+    UI.toggle(s, "mstrainbow", "Auto Rainbow Chests", "Teleports to the Giant Rainbow when it opens and walks through every chest so your pets break them - overrides Farm, Area Farm and Store Farm while active", false)
+    UI.status(s, "mstrainbow", "Off")
 
     s = UI.section(eventTab, "Season pass", THEME.gold)
     UI.toggle(s, "eventpass", "Auto Season Pass", "Spends Season Tokens: opens the huge's tier, saves for the huge, then buys the rest", false)
@@ -6126,6 +6374,7 @@ env.__PS99HUB_CLEANUP = function()
         end
     end)
     for k in pairs(S.on) do S.on[k] = false end
+    S.rainbowOverride = false
     env.__PS99HUB_FARM_ON = false
     pcall(function() G.Variables.OpeningEgg = 0 end)
     pcall(function() UI.sceneHandle.stop() end)
