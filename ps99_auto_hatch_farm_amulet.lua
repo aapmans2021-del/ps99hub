@@ -2713,6 +2713,13 @@ do
                 Party = require(Lib.Util.MysteryStoreParty),
                 Rainbow = require(Lib.Util.MysteryStoreRainbow),
                 Gumball = require(Lib.Util.MysteryStoreGumball),
+                Hud = require(Lib.Client.MysteryStoreCmds.Hud),
+                FFlags = require(Lib.Client.FFlags),
+                Cmds = require(Lib.Client.MysteryStoreCmds),
+                Schedule = require(Lib.Util.MysteryStoreSchedule),
+                Lane = require(Lib.Util.MysteryStoreLane),
+                Rush = require(Lib.Util.MysteryStoreRush),
+                Order = require(Lib.Util.MysteryStoreOrder),
             }
         end)
         if ok then M = m end
@@ -2754,6 +2761,10 @@ do
         local okM, model = pcall(function() return plot:GetModel() end)
         if not (okM and model and model.Parent) then return nil end
         return plot, model, m
+    end
+    function MStore.tokens(m)
+        local ok, n = pcall(m.Hud.TokenCount)
+        return ok and tonumber(n) or 0
     end
     function MStore.coins(m)
         local ok, n = pcall(function() return m.Items.Currency(m.Types.COIN):CountAny() end)
@@ -2850,97 +2861,344 @@ do
         return out
     end
 
-    -- STORE FARM: pets on every store breakable, you parked on the Stock Pad
+    -- EVENT DIRECTOR: the one owner of your character inside Squishy Trading.
+    -- Features post claims (a spot + a priority, refreshed every tick and
+    -- expiring on their own); the highest live claim decides where you stand
+    -- and what your pets hit, so features never drag you in two directions.
+    -- Priorities: 100 Celestial request · 90 Bulk Buyer · 75 restock during
+    -- Rush/Party · 70 booth ran dry · 65 Exotic+ request · 60 rainbow chest ·
+    -- 45 gumball · 35 other request · 30 rainbow end zone · 10 store parking
+    local Director = { claims = {}, holder = nil, arrived = false, resetAt = 0 }
+    MStore.Director = Director
+    env.__PS99HUB_MSTORE = MStore
+    function MStore.claim(key, pri, spot, opts)
+        opts = opts or {}
+        Director.claims[key] = { key = key, pri = pri, spot = spot, label = opts.label or key, targets = opts.targets,
+            reach = opts.reach or 5, expires = os.clock() + (opts.ttl or 3) }
+    end
+    function MStore.unclaim(key) Director.claims[key] = nil end
+    function MStore.holding(key) return Director.holder == key and Director.arrived end
+    function MStore.doing()
+        local c = Director.holder and Director.claims[Director.holder]
+        return c and c.label or nil
+    end
+    local function spotOf(c)
+        local s = c.spot
+        if type(s) == "function" then
+            local ok, v = pcall(s)
+            s = ok and v or nil
+        end
+        if typeof(s) == "CFrame" then s = s.Position end
+        return typeof(s) == "Vector3" and s or nil
+    end
+    task.spawn(function()
+        local assigned, source, drove = {}, nil, false
+        while alive() do
+            local plot, model = MStore.plot()
+            local now = os.clock()
+            if not plot then table.clear(Director.claims) end
+            for k, c in pairs(Director.claims) do
+                if now > c.expires then Director.claims[k] = nil end
+            end
+            local best
+            for _, c in pairs(Director.claims) do
+                if not best or c.pri > best.pri then best = c end
+            end
+            Director.holder = best and best.key or nil
+            S.rainbowOverride = best ~= nil and best.key:sub(1, 7) == "rainbow"
+            local root = hrp()
+            Director.arrived = false
+            -- never anchored: an anchored root stops replicating, the server
+            -- keeps you at the old spot and refuses pad, crank and pet damage
+            if best and root and not moving then
+                local pos = spotOf(best)
+                if pos then
+                    if root.Anchored then root.Anchored = false end
+                    local d = (root.Position - pos).Magnitude
+                    if d > best.reach then
+                        root.AssemblyLinearVelocity = Vector3.zero
+                        root.CFrame = CFrame.new(pos)
+                        d = 0
+                    end
+                    Director.arrived = d <= best.reach + 2
+                end
+            end
+            local targets, src
+            if best and best.targets then
+                local ok, t = pcall(best.targets)
+                targets, src = ok and t or nil, best.key
+            elseif plot and S.on.mstfarm then
+                targets, src = MStore.breakables(model), "store"
+            end
+            if src ~= source or (S.resetFarmPets or 0) > Director.resetAt then
+                table.clear(assigned)
+                Director.resetAt = os.clock()
+                source = src
+            end
+            if targets and #targets > 0 then
+                Director.pets, Director.busy = F.drivePets(assigned, targets)
+                Director.targetCount = #targets
+                drove = true
+            else
+                Director.pets, Director.busy, Director.targetCount = nil, 0, targets and 0 or nil
+                if drove and not targets then
+                    F.releasePets()
+                    S.resetFarmPets = os.clock()
+                    drove = false
+                end
+            end
+            task.wait(0.2)
+        end
+    end)
+
+    -- booth contents by box tier
+    function MStore.boothTiers(plot, m)
+        local okB, booth = pcall(function() return plot:Save(m.Types.VAR.Booth) end)
+        local tiers, slots = {}, {}
+        for k, v in pairs(okB and type(booth) == "table" and booth or {}) do
+            local slot = m.Types.SlotIndex(tostring(k))
+            if slot and type(v) == "table" and type(v.Id) == "string" then
+                local t = m.Boxes.Index(v.Id)
+                if t then
+                    tiers[t] = (tiers[t] or 0) + 1
+                    slots[#slots + 1] = { slot = slot, tier = t }
+                end
+            end
+        end
+        return tiers, slots
+    end
+    function MStore.lockedBoxes(m, tier)
+        local box = m.Boxes.Box(tier)
+        local ok, list = pcall(function() return m.Items.Lootbox(box.Id):FindAny() end)
+        local n = 0
+        for _, it in ipairs(ok and type(list) == "table" and list or {}) do
+            local okL, locked = pcall(function() return it:IsLocked() end)
+            if okL and locked then n += tonumber(it:GetAmount()) or 0 end
+        end
+        return n
+    end
+    -- what each customer walking to YOUR store wants. Every client sees every
+    -- store's customers; c.Base is the plot they're heading for. Tier 3+
+    -- customers are picky (one exact box), and c.Want overrides that.
+    function MStore.requests(plot, m)
+        local out = {}
+        local okC, C = pcall(m.Cmds.Feature, "Customers")
+        if not (okC and C) then return out end
+        local okI, ids = pcall(C.Ids)
+        local okB, myBase = pcall(function() return plot:GetId() end)
+        if not (okI and okB) then return out end
+        for _, id in ipairs(ids or {}) do
+            local okG, c = pcall(C.Get, id)
+            if okG and type(c) == "table" and tostring(c.Base) == tostring(myBase) and not c.Sold then
+                local tier = type(c.Want) == "number" and c.Want == c.Want and c.Want or nil
+                if not tier then
+                    local okP, picky = pcall(m.Schedule.IsPicky, c.Tier)
+                    if okP and picky then
+                        local okW, box = pcall(m.Schedule.WantedBox, c.Tier)
+                        tier = okW and type(box) == "table" and m.Boxes.Index(box.Id) or nil
+                    end
+                end
+                if tier then out[#out + 1] = { id = id, tier = math.floor(tier) } end
+            end
+        end
+        return out
+    end
+    -- Rush (incl. its run-up, where a customer at your booth earns free
+    -- boxes) and Street Party both mean more customers: keep the booth full
+    function MStore.busyWindow(m)
+        local okR, st = pcall(m.Rush.State)
+        if okR and type(st) == "table" then
+            if st.active then return "Rush" end
+            local now = workspace:GetServerTimeNow()
+            local starts = tonumber(st.starts) or 0
+            if starts > now and starts - now <= 90 then return "Rush incoming" end
+        end
+        local okP, party = pcall(m.Party.Active)
+        if okP and party then return "Street Party" end
+        return nil
+    end
+
+    -- STORE FARM: pets on your store floor, you parked on the Stock Pad
+    -- (the director drives the pets; this just keeps the parking claim up)
     local running = false
     function MStore.startFarm()
         if running then return end
         running = true
         task.spawn(function()
-            local assigned, hits, lastTp = {}, 0, 0
-            -- Lootbags are picked up as Orbs by Auto Pickup Everything (the
-            -- "Lootbags_Claim" remote this used to fire no longer exists in the
-            -- game, so that call was a silent no-op on every store drop).
             while S.on.mstfarm and alive() do
-                if S.rainbowOverride then
-                    setStatus("mstfarm", "Paused — Rainbow Chests override active")
-                    task.wait(2)
-                    continue
-                end
                 local plot, model = MStore.plot()
                 if not plot then
                     setStatus("mstfarm", "Only works inside your Squishy Trading store")
                     task.wait(1.5)
                 else
-                    if (S.resetFarmPets or 0) > (MStore.farmResetAt or 0) then
-                        table.clear(assigned)
-                        MStore.farmResetAt = os.clock()
-                    end
-                    local root = hrp()
-                    local padCF = MStore.padCFrame(model)
-                    if S.on.mstpark ~= false and root and padCF and not moving
-                        and not MStore.onPad(model, root) and os.clock() - lastTp > 3 then
-                        root.AssemblyLinearVelocity = Vector3.zero
-                        root.CFrame = padCF
-                        lastTp = os.clock()
-                    end
-                    local valid = MStore.breakables(model)
-                    local petCount, busy = F.drivePets(assigned, valid)
-                    if #valid > 0 and petCount > 0 then
-                        hits += 1
-                        if hits % 15 == 1 then
-                            setStatus("mstfarm", ("Farming your store  ·  %d pets on %d of %d breakables%s"):format(petCount, busy, #valid,
-                                (root and MStore.onPad(model, root)) and "  ·  on the Stock Pad" or ""))
-                        end
-                        task.wait(0.1)
+                    if S.on.mstpark ~= false then
+                        MStore.claim("park", 10, function() return MStore.padCFrame(model) end, { label = "Farming the store on the Stock Pad", ttl = 2 })
                     else
-                        setStatus("mstfarm", petCount == 0 and "No pets equipped" or "Waiting for store breakables to respawn")
-                        task.wait(0.5)
+                        MStore.unclaim("park")
                     end
+                    -- an empty booth sells nothing: refill it even if Auto
+                    -- Restock is off whenever another job has you away
+                    if not S.on.mststock then pcall(MStore.restockTick) end
+                    local doing = MStore.doing()
+                    if Director.holder and Director.holder ~= "park" then
+                        setStatus("mstfarm", ("Your pets are busy  ·  %s"):format(doing or Director.holder))
+                    elseif Director.pets == 0 then
+                        setStatus("mstfarm", "No pets equipped")
+                    elseif (Director.targetCount or 0) == 0 then
+                        setStatus("mstfarm", "Waiting for store breakables to respawn")
+                    else
+                        setStatus("mstfarm", ("Farming your store  ·  %d pets on %d of %d breakables%s"):format(Director.pets or 0, Director.busy or 0,
+                            Director.targetCount or 0, MStore.holding("park") and "  ·  on the Stock Pad" or ""))
+                    end
+                    task.wait(1)
                 end
             end
-            F.releasePets()
+            MStore.unclaim("park")
             running = false
         end)
     end
 
-    -- AUTO RESTOCK: hop onto the Stock Pad whenever the booth has a gap,
-    -- wait for it to fill, then go back to where you were
-    local lastRestock = 0
+    -- AUTO RESTOCK: when something else has you away from the pad and the
+    -- booth runs low, hop back just long enough to refill it. During a Rush,
+    -- its run-up or a Street Party the booth is kept full instead.
+    local restockUntil, restockCooldown, boothBefore = 0, 0, 0
     loop("mststock", 1, function()
+        setStatus("mststock", MStore.restockTick())
+    end)
+    function MStore.restockTick()
         local plot, model, m = MStore.plot()
-        if not plot then return setStatus("mststock", "Join Squishy Trading to use this") end
+        if not plot then
+            MStore.unclaim("restock")
+            return "Join Squishy Trading to use this"
+        end
         local filled, cap = MStore.booth(plot, m)
         local _, total = MStore.boxCounts(m)
-        local root = hrp()
-        if filled >= cap then
-            return setStatus("mststock", ("Booth full  ·  %d / %d slots  ·  %s boxes left"):format(filled, cap, commas(total)))
-        end
-        if total <= 0 then
-            return setStatus("mststock", ("Booth %d / %d  ·  out of boxes - farm the store for more"):format(filled, cap))
-        end
-        if root and MStore.onPad(model, root) then
-            return setStatus("mststock", ("Restocking on the pad  ·  %d / %d slots"):format(filled, cap))
-        end
-        if os.clock() - lastRestock < 4 or moving then return end
-        local padCF = MStore.padCFrame(model)
-        if not padCF then return setStatus("mststock", "Couldn't find your Stock Pad") end
-        lastRestock = os.clock()
-        local before = filled
-        withTeleport(function(r)
-            r.AssemblyLinearVelocity = Vector3.zero
-            r.CFrame = padCF
-            local t0 = os.clock()
-            while os.clock() - t0 < 12 and S.on.mststock and alive() do
-                local f, c = MStore.booth(plot, m)
-                if f >= c then break end
-                task.wait(0.25)
+        local busy = MStore.busyWindow(m)
+        local now = os.clock()
+        local pad = function() return MStore.padCFrame(model) end
+        if filled >= cap or total <= 0 then
+            if restockUntil > 0 then
+                S.counts.mstock = (S.counts.mstock or 0) + math.max(0, filled - boothBefore)
+                restockUntil, restockCooldown = 0, now + 20
             end
-        end)
-        lastRestock = os.clock()
-        local after, cap2 = MStore.booth(plot, m)
-        S.counts.mstock = (S.counts.mstock or 0) + math.max(0, after - before)
-        setStatus("mststock", ("Restocked %d box%s  ·  booth %d / %d  ·  %s this session"):format(math.max(0, after - before),
-            after - before == 1 and "" or "es", after, cap2, commas(S.counts.mstock)))
+            MStore.unclaim("restock")
+            return total <= 0 and ("Booth %d / %d  ·  out of boxes - farm the store for more"):format(filled, cap)
+                or ("Booth full  ·  %d / %d slots  ·  %s boxes in your bag%s"):format(filled, cap, commas(total), busy and ("  ·  " .. busy) or "")
+        end
+        local pri
+        if busy then
+            pri = 75
+        elseif filled <= math.floor(cap / 3) and (now >= restockCooldown or restockUntil > 0) then
+            pri = 70
+        else
+            pri = 15
+        end
+        -- an urgent hop gets 10 seconds, then 20 seconds back on whatever
+        -- else was going on before it may try again
+        if pri == 70 then
+            if restockUntil == 0 then restockUntil, boothBefore = now + 10, filled end
+            if now > restockUntil then
+                restockUntil, restockCooldown = 0, now + 20
+                MStore.unclaim("restock")
+                return ("Booth %d / %d  ·  stocking is slow, trying again shortly"):format(filled, cap)
+            end
+        else
+            restockUntil = 0
+        end
+        MStore.claim("restock", pri, pad, { label = busy and ("Keeping the booth full for the " .. busy) or "Refilling the booth", ttl = 2 })
+        return ("%s  ·  booth %d / %d  ·  %s restocked this session"):format(
+            MStore.holding("restock") and "Restocking on the pad" or "Booth has gaps", filled, cap, commas(S.counts.mstock or 0))
+    end
+
+    -- CUSTOMER REQUESTS: a customer walking to your store asks for one exact
+    -- box. If you own it and it isn't on the booth, you're put on the Stock
+    -- Pad so the game shelves it for them. Celestial requests beat everything
+    -- else (even the rainbow); if the booth is full the weakest box is taken
+    -- off to make room for it.
+    local CELESTIAL = 9
+    local pendingCelestial, celestialSince = false, 0
+    loop("mstcelestial", 0.5, function()
+        local plot, model, m = MStore.plot()
+        if not plot then
+            MStore.unclaim("celestial")
+            return setStatus("mstcelestial", "Join Squishy Trading to use this")
+        end
+        local wants = false
+        for _, r in ipairs(MStore.requests(plot, m)) do
+            if r.tier >= CELESTIAL then wants = true break end
+        end
+        local have = MStore.boxStack(m, CELESTIAL)
+        local tiers, slots = MStore.boothTiers(plot, m)
+        local onBooth = (tiers[CELESTIAL] or 0) > 0
+        if pendingCelestial and onBooth then
+            pendingCelestial = false
+            S.counts.mstcelestial = (S.counts.mstcelestial or 0) + 1
+            UI.toast("CELESTIAL ON THE BOOTH", "A customer asked for a Celestial Box - it's on your booth now", Color3.fromRGB(150, 220, 255))
+        end
+        if not wants or onBooth then
+            pendingCelestial = false
+            MStore.unclaim("celestial")
+            return setStatus("mstcelestial", wants and "A customer wants a Celestial  ·  it's on your booth"
+                or ("Watching for Celestial requests  ·  %d in your bag  ·  %d put up this session"):format(have, S.counts.mstcelestial or 0))
+        end
+        if have <= 0 then
+            MStore.unclaim("celestial")
+            local locked = MStore.lockedBoxes(m, CELESTIAL)
+            return setStatus("mstcelestial", locked > 0
+                and ("A customer wants a Celestial  ·  yours (%d) are locked, unlock one to sell it"):format(locked)
+                or "A customer wants a Celestial  ·  you don't have one")
+        end
+        if not pendingCelestial then
+            pendingCelestial, celestialSince = true, os.clock()
+            UI.toast("CELESTIAL REQUEST", "A customer wants a Celestial Box - heading to the Stock Pad", Color3.fromRGB(150, 220, 255))
+        end
+        MStore.claim("celestial", 100, function() return MStore.padCFrame(model) end, { label = "Putting a Celestial Box on the booth", ttl = 2 })
+        local filled, cap = MStore.booth(plot, m)
+        -- on the pad for a few seconds with a full booth and still no Celestial:
+        -- take the weakest box off (never slot 1, the game's best-box slot)
+        if MStore.holding("celestial") and filled >= cap and os.clock() - celestialSince > 3 then
+            local weakest
+            for _, s in ipairs(slots) do
+                if s.slot ~= 1 and s.tier < CELESTIAL and (not weakest or s.tier < weakest.tier) then weakest = s end
+            end
+            if weakest then
+                pcall(function() return plot:Invoke(m.Types.NET.UnstockBox, weakest.slot) end)
+                celestialSince = os.clock()
+            end
+        end
+        setStatus("mstcelestial", MStore.holding("celestial") and "Celestial requested  ·  on the Stock Pad putting it up"
+            or "Celestial requested  ·  heading to the Stock Pad")
+    end)
+
+    -- other box requests: Exotic and up outrank the rainbow chests, lower
+    -- tiers are served whenever nothing more important is going on
+    local servingTier
+    loop("mstrequests", 1, function()
+        local plot, model, m = MStore.plot()
+        if not plot then
+            MStore.unclaim("request")
+            return setStatus("mstrequests", "Join Squishy Trading to use this")
+        end
+        local tiers = MStore.boothTiers(plot, m)
+        if servingTier and (tiers[servingTier] or 0) > 0 then
+            S.counts.mstrequests = (S.counts.mstrequests or 0) + 1
+            servingTier = nil
+        end
+        local best
+        for _, r in ipairs(MStore.requests(plot, m)) do
+            if r.tier < CELESTIAL and (tiers[r.tier] or 0) == 0 and MStore.boxStack(m, r.tier) > 0 then
+                if not best or r.tier > best then best = r.tier end
+            end
+        end
+        if not best then
+            servingTier = nil
+            MStore.unclaim("request")
+            return setStatus("mstrequests", ("Every request heading your way is covered  ·  %d served this session"):format(S.counts.mstrequests or 0))
+        end
+        local name = m.Boxes.Box(best).Name
+        servingTier = best
+        MStore.claim("request", best >= 6 and 65 or 35, function() return MStore.padCFrame(model) end, { label = "Putting a " .. name .. " up for a customer", ttl = 2 })
+        setStatus("mstrequests", ("A customer wants a %s  ·  %s"):format(name, MStore.holding("request") and "on the Stock Pad putting it up" or "waiting for a free moment"))
     end)
 
     -- AUTO LEVELS: next store level as soon as you can pay for it
@@ -3042,16 +3300,42 @@ do
         if #bought > 0 then setStatus("mstupgrades", "Bought " .. table.concat(bought, ", ")) end
     end)
 
+    -- tiers other features are counting on right now: the Bulk Buyer's tier
+    -- (open, or arriving within 2 minutes) and a live Celebrity Order's basket
+    function MStore.heldTiers(m)
+        local hold = {}
+        if S.on.mstbulk then
+            local okB, cur = pcall(m.Bulk.Current)
+            if okB and type(cur) == "table" and tonumber(cur.Box) then
+                local soon = cur.Open or ((tonumber(cur.Opens) or 0) - workspace:GetServerTimeNow() <= 120)
+                local okS, sold = pcall(m.Bulk.SoldOut, cur)
+                if soon and not (okS and sold) then hold[math.floor(cur.Box)] = "Bulk Buyer" end
+            end
+        end
+        local okO, st = pcall(m.Order.State)
+        if okO and type(st) == "table" and st.active and (tonumber(st.id) or 0) > 0 then
+            local okK, basket = pcall(m.Order.Basket, st.id)
+            for _, t in ipairs(okK and type(basket) == "table" and basket or {}) do hold[math.floor(t)] = "Celebrity Order" end
+        end
+        return hold
+    end
+
     -- AUTO MERGE: boxes into the next tier in the merge machine, keeping a
-    -- stock of every tier back so the booth (and celebrity orders) never run dry
+    -- stock of every tier back so the booth never runs dry, and never merging
+    -- away a tier the Bulk Buyer or a Celebrity Order is about to take
     loop("mstcombine", 3, function()
         local plot, _, m = MStore.plot()
         if not plot then return setStatus("mstcombine", "Join Squishy Trading to use this") end
         local upTo = math.clamp(math.floor(tonumber(Settings.values.mstCombineTo) or 3), 2, m.Boxes.Count())
         local keep = math.max(0, math.floor(tonumber(Settings.values.mstKeepBoxes) or 40))
-        local made, why = {}, nil
+        local hold = MStore.heldTiers(m)
+        local made, why, held = {}, nil, {}
         for tier = 1, upTo - 1 do
             if not S.on.mstcombine then break end
+            if hold[tier] then
+                held[#held + 1] = ("%s for the %s"):format(m.Boxes.Box(tier).Name, hold[tier])
+                continue
+            end
             local ratio = tonumber(select(2, pcall(m.Combine.Ratio, tier))) or 0
             local have, stack = MStore.boxStack(m, tier)
             if ratio > 0 and stack then
@@ -3070,15 +3354,16 @@ do
                 end
             end
         end
+        local holding = #held > 0 and ("  ·  holding " .. table.concat(held, ", ")) or ""
         if #made > 0 then
-            setStatus("mstcombine", ("Merged into %s  ·  %s this session"):format(table.concat(made, ", "), commas(S.counts.mstmerge)))
+            setStatus("mstcombine", ("Merged into %s  ·  %s this session%s"):format(table.concat(made, ", "), commas(S.counts.mstmerge), holding))
         elseif why then
             setStatus("mstcombine", "Merge refused: " .. why)
         else
             local counts = MStore.boxCounts(m)
             local parts = {}
             for i = 1, upTo do parts[#parts + 1] = ("%s %s"):format(commas(counts[i] or 0), (m.Boxes.Box(i).Name:gsub(" Box$", ""))) end
-            setStatus("mstcombine", ("Nothing to merge (keeping %d of each)  ·  %s"):format(keep, table.concat(parts, " · ")))
+            setStatus("mstcombine", ("Nothing to merge (keeping %d of each)%s  ·  %s"):format(keep, holding, table.concat(parts, " · ")))
         end
     end)
 
@@ -3208,8 +3493,9 @@ do
         elseif plinths > 0 and haveAtOrAbove(best.tier) >= plinths then
             setStatus("mstmerchant", "Already have enough top-tier decor for every plinth")
         else
-            setStatus("mstmerchant", ("Saving for %s  ·  %s / %s coins%s"):format(best.name, short(coins), short(best.price),
-                reserve > 0 and "  ·  Store Level first" or ""))
+            setStatus("mstmerchant", reserve > 0
+                and ("%s costs %s  ·  holding %s for the next Store Level  ·  you have %s"):format(best.name, short(best.price), short(reserve), short(coins))
+                or ("Saving for %s  ·  %s / %s coins"):format(best.name, short(coins), short(best.price)))
         end
     end)
 
@@ -3358,65 +3644,143 @@ do
         end
     end)
 
-    -- BULK BUYER: a periodic visitor who buys a specific box tier in bulk.
-    -- Opens every 30 min for 5 min; sells up to 25 boxes at once via
-    -- plot:Invoke("BK_Unload", ...). Only works while Bulk.Allowed() is
-    -- true (store level + proximity to the booth area).
-    loop("mstbulk", 5, function()
-        local plot, model, m = MStore.plot()
-        if not plot then return setStatus("mstbulk", "Join Squishy Trading to use this") end
-        local cur = m.Bulk.Current()
-        if not (type(cur) == "table" and cur.Open) then
-            local nextOpen = cur and tonumber(cur.Opens) or 0
-            local now = workspace:GetServerTimeNow()
-            local wait = math.max(0, nextOpen - now)
-            if wait > 0 then
-                return setStatus("mstbulk", ("Bulk Buyer closed  ·  opens in %d:%02d"):format(wait // 60, math.floor(wait % 60)))
-            end
-            return setStatus("mstbulk", "Bulk Buyer not open right now")
+    -- BULK BUYER: visits the street every 30 min for 5 min wanting one box
+    -- tier. One sale per visit, the server takes up to 25 of that tier and
+    -- charges a fee per box; you must be within its reach (14 studs) of him.
+    -- His spot is worked out the same way the game's own client places him.
+    local bulkPath, bulkPathId, bulkStreet, bulkSold = nil, nil, nil, {}
+    function MStore.bulkSpot(m, cur)
+        if not bulkStreet then
+            local active = G.THINGS:FindFirstChild("__INSTANCE_CONTAINER")
+            active = active and active:FindFirstChild("Active")
+            local inst = active and active:FindFirstChild("MysteryStore")
+            if not inst then return nil end
+            local okS, st = pcall(function() return m.Bulk.Street(m.Lane.ReadAnchors(inst)) end)
+            bulkStreet = okS and st or nil
+            if not bulkStreet then return nil end
         end
-        local wantedTier = tonumber(cur.Box) or 0
-        if wantedTier <= 0 then return setStatus("mstbulk", "Bulk Buyer wants nothing") end
-        local have, stack = MStore.boxStack(m, wantedTier)
+        if bulkPathId ~= cur.Id then
+            local okW, p = pcall(m.Bulk.Walk, m.Lane, bulkStreet, cur.Id)
+            bulkPath, bulkPathId = okW and p or nil, cur.Id
+        end
+        if not bulkPath then return nil end
+        local okP, cf = pcall(m.Bulk.Where, m.Lane, bulkPath, cur, workspace:GetServerTimeNow())
+        return okP and typeof(cf) == "CFrame" and cf.Position or nil
+    end
+    loop("mstbulk", 1, function()
+        local plot, _, m = MStore.plot()
+        if not plot then
+            MStore.unclaim("bulk")
+            return setStatus("mstbulk", "Join Squishy Trading to use this")
+        end
+        local okC, cur = pcall(m.Bulk.Current)
+        if not (okC and type(cur) == "table") then return setStatus("mstbulk", "Bulk Buyer isn't readable right now") end
+        local now = workspace:GetServerTimeNow()
+        local tier = math.floor(tonumber(cur.Box) or 0)
+        local box = m.Boxes.Box(tier)
+        local name = box and (box.Name .. "es") or "boxes"
+        if not cur.Open then
+            MStore.unclaim("bulk")
+            local wait = math.max(0, (tonumber(cur.Opens) or 0) - now)
+            return setStatus("mstbulk", ("Bulk Buyer closed  ·  next wants %s  ·  arrives in %d:%02d"):format(name, wait // 60, math.floor(wait % 60)))
+        end
+        local okS, soldOut = pcall(m.Bulk.SoldOut, cur)
+        if bulkSold[cur.Id] or (okS and soldOut) then
+            MStore.unclaim("bulk")
+            return setStatus("mstbulk", ("Already sold to this visit  ·  %s boxes sold this session"):format(commas(S.counts.mstbulk or 0)))
+        end
+        if tier >= CELESTIAL then
+            MStore.unclaim("bulk")
+            return setStatus("mstbulk", "Bulk Buyer wants Celestial Boxes  ·  those are never sold to him")
+        end
+        local have = MStore.boxStack(m, tier)
         local keep = math.max(0, math.floor(tonumber(Settings.values.mstKeepBoxes) or 40))
-        local sellable = math.max(0, have - keep)
-        if sellable <= 0 then
-            local closes = tonumber(cur.Closes) or 0
-            local left = math.max(0, closes - workspace:GetServerTimeNow())
-            return setStatus("mstbulk", ("Wants %s  ·  you have %d (keeping %d)  ·  %ds left"):format(
-                m.Boxes.Box(wantedTier) and m.Boxes.Box(wantedTier).Name or ("Tier " .. wantedTier), have, keep, math.floor(left)))
+        local left = math.floor(math.max(0, (tonumber(cur.Closes) or 0) - now))
+        if have <= keep then
+            MStore.unclaim("bulk")
+            return setStatus("mstbulk", ("Wants %s  ·  you have %d, keeping %d for the booth  ·  %ds left"):format(name, have, keep, left))
         end
-        local batch = math.min(sellable, tonumber(m.Bulk.MaxStack()) or 25)
-        if stack then
-            local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.SellBulk, stack:GetUID(), batch) end)
-            if ok and a then
-                S.counts.mstbulk = (S.counts.mstbulk or 0) + batch
-                setStatus("mstbulk", ("Sold %d %s to Bulk Buyer  ·  %s sold this session"):format(
-                    batch, m.Boxes.Box(wantedTier).Name, commas(S.counts.mstbulk)))
-            else
-                setStatus("mstbulk", "Bulk sell refused: " .. tostring(ok and (b or a) or a))
-            end
+        local n = math.min(have, tonumber(m.Bulk.MaxStack()) or 25)
+        local fee = (tonumber(select(2, pcall(m.Bulk.Fee, tier))) or 0) * n
+        local coins = MStore.coins(m)
+        if fee > coins then
+            MStore.unclaim("bulk")
+            return setStatus("mstbulk", ("Wants %s  ·  fee for %d is %s, you have %s  ·  %ds left"):format(name, n, short(fee), short(coins), left))
+        end
+        local spot = MStore.bulkSpot(m, cur)
+        if not spot then return setStatus("mstbulk", "Couldn't work out where the Bulk Buyer is") end
+        local reach = tonumber(select(2, pcall(m.Bulk.Reach))) or 14
+        MStore.claim("bulk", 90, function() return MStore.bulkSpot(m, cur) end, { label = "Selling " .. name .. " to the Bulk Buyer", reach = math.max(3, reach - 6), ttl = 2 })
+        if not MStore.holding("bulk") then return setStatus("mstbulk", ("Wants %s  ·  walking over to him  ·  %ds left"):format(name, left)) end
+        local ok, a, b, sold = pcall(function() return plot:Invoke(m.Types.NET.SellBulk, cur.Id) end)
+        if ok and a == true then
+            bulkSold[cur.Id] = true
+            MStore.unclaim("bulk")
+            local got = tonumber(sold) or n
+            S.counts.mstbulk = (S.counts.mstbulk or 0) + got
+            local spent = coins - MStore.coins(m)
+            setStatus("mstbulk", ("Sold %d %s to the Bulk Buyer  ·  coins %s%s  ·  %s this session"):format(got, name,
+                spent >= 0 and "-" or "+", short(math.abs(spent)), commas(S.counts.mstbulk)))
+        else
+            local why = tostring(ok and (b or a) or a)
+            if why:find("already sold") then bulkSold[cur.Id] = true MStore.unclaim("bulk") end
+            setStatus("mstbulk", "Bulk sale refused: " .. why)
         end
     end)
 
-    -- GUMBALL MACHINE: auto-crank the machine in the Rainbow area for
-    -- diamonds, potions and other pity rewards. Each crank costs store coins.
+    -- spot on the end-zone floor 9 studs in front of the Gumball Machine:
+    -- inside the crank prompt range (12) and inside the end zone's bounds
+    function MStore.gumballStand()
+        local active = G.THINGS:FindFirstChild("__INSTANCE_CONTAINER")
+        active = active and active:FindFirstChild("Active")
+        local inst = active and active:FindFirstChild("MysteryStore")
+        local rainbow = inst and inst:FindFirstChild("RAINBOW")
+        local machine = rainbow and rainbow:FindFirstChild("GumballMachine")
+        if not machine then return nil end
+        local ok, mp = pcall(function() return machine:GetPivot().Position end)
+        return ok and (mp + Vector3.new(9, 1.5, 0)) or nil
+    end
+
+    -- GUMBALL MACHINE: spends Gumball Tokens (earned from Rainbow Chests),
+    -- up to the game's per-crank cap at a time, standing at the machine
+    local gumballRetryAt = 0
     loop("mstgumball", 4, function()
         local plot, _, m = MStore.plot()
-        if not plot then return setStatus("mstgumball", "Join Squishy Trading to use this") end
-        local rows = m.Gumball.CrankRows()
-        if type(rows) ~= "table" or #rows == 0 then
+        if not plot then
+            MStore.unclaim("gumball")
+            return setStatus("mstgumball", "Join Squishy Trading to use this")
+        end
+        local okR, rows = pcall(m.Gumball.CrankRows)
+        if not okR or type(rows) ~= "table" or #rows == 0 then
+            MStore.unclaim("gumball")
             return setStatus("mstgumball", "Gumball Machine has no prizes right now")
         end
-        local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.GumballCrank) end)
+        if os.clock() < gumballRetryAt then return end
+        local tokens = math.floor(MStore.tokens(m))
+        if tokens <= 0 then
+            MStore.unclaim("gumball")
+            return setStatus("mstgumball", ("No Gumball Tokens  ·  break Rainbow Chests for more  ·  %d cranks this session"):format(S.counts.mstgumball or 0))
+        end
+        local stand = MStore.gumballStand()
+        if not stand then return setStatus("mstgumball", "Couldn't find the Gumball Machine") end
+        local okMax, cap = pcall(function() return m.FFlags.Get(m.FFlags.Keys.MysteryStore_GumballMaxCrank) end)
+        cap = okMax and tonumber(cap) or 10
+        local n = math.clamp(tokens, 1, math.max(1, cap))
+        local root = hrp()
+        local near = root and (root.Position - stand).Magnitude <= 10
+        if not near then
+            MStore.claim("gumball", 45, stand, { label = ("Spending %d Gumball Tokens"):format(tokens), ttl = 5 })
+            return setStatus("mstgumball", ("%d tokens  ·  %s"):format(tokens, Director.holder == "gumball" and "heading to the machine" or "waiting for a free moment"))
+        end
+        local ok, a, b = pcall(function() return plot:Invoke(m.Types.NET.GumballCrank, n) end)
         if ok and a then
-            S.counts.mstgumball = (S.counts.mstgumball or 0) + 1
-            local prize = type(b) == "string" and b or (type(a) == "string" and a or "something")
-            setStatus("mstgumball", ("Cranked #%d  ·  %s"):format(S.counts.mstgumball, prize))
-        elseif ok and type(a) == "string" and (a:lower():find("coin") or a:lower():find("afford")) then
-            setStatus("mstgumball", "Not enough Store Coins for a crank")
+            S.counts.mstgumball = (S.counts.mstgumball or 0) + n
+            setStatus("mstgumball", ("Cranked %d  ·  %d tokens left  ·  %d cranks this session"):format(n, math.max(0, tokens - n), S.counts.mstgumball))
+            if tokens - n <= 0 then MStore.unclaim("gumball") end
         else
-            setStatus("mstgumball", "Crank refused: " .. tostring(ok and (b or a) or a))
+            MStore.unclaim("gumball")
+            gumballRetryAt = os.clock() + 60
+            setStatus("mstgumball", "Crank refused: " .. tostring(ok and (b or a) or a) .. "  ·  trying again in a minute")
         end
     end)
 
@@ -3457,25 +3821,27 @@ do
         if pub then
             if not sawRainbow then
                 sawRainbow = true
-                UI.toast("RAINBOW CHESTS", "Rainbow Chests are open in Squishy Trading - spend your tokens!", Color3.fromRGB(255, 150, 220))
+                UI.toast("RAINBOW CHESTS", "The Giant Rainbow is open in Squishy Trading - break the chests for Gumball Tokens!", Color3.fromRGB(255, 150, 220))
             end
-            local endOpen = m.Rainbow.EndOpen()
-            setStatus("mstrainbowalert", ("RAINBOW OPEN  ·  %d tokens  ·  %s"):format(
-                tonumber(m.Rainbow.ChestTokens()) or 0, endOpen and "closing soon" or "open"))
+            local part = tonumber(workspace:GetAttribute(m.Rainbow.ATTR.Part)) or 0
+            setStatus("mstrainbowalert", ("RAINBOW OPEN  ·  %s  ·  %d tokens"):format(
+                part > m.Rainbow.CHESTS and "end zone" or ("chest %d / %d"):format(math.max(part, 1), m.Rainbow.CHESTS), MStore.tokens(m)))
         else
             sawRainbow = false
             local period = m.Rainbow.PeriodSeconds()
-            setStatus("mstrainbowalert", ("Watching for Rainbow Chests  ·  %d tokens  ·  opens every %dm"):format(
-                tonumber(m.Rainbow.ChestTokens()) or 0, math.floor(period / 60)))
+            setStatus("mstrainbowalert", ("Watching for the Giant Rainbow  ·  %d tokens  ·  opens every %dm"):format(
+                MStore.tokens(m), math.floor(period / 60)))
         end
     end)
 
-    -- AUTO RAINBOW CHESTS: when the Giant Rainbow opens, override farm loops,
-    -- teleport to the rainbow area and walk through every chest so pets break
-    -- them. Chests are breakables at known positions along a straight uphill
-    -- path (Z = -15580, X descending, Y rising). CHEST_REACH is 30 studs so
-    -- parking at each position for a few seconds lets pets clear them.
-    local RAINBOW_PAD_POS = Vector3.new(16030, 2004, -15204)
+    -- AUTO RAINBOW CHESTS: the Giant Rainbow is server-wide. Its chests are
+    -- breakables ("Rainbow Chest N (Mystery Store)") that spawn one at a time;
+    -- workspace attribute MysteryStoreRainbowPart is the current chest, and
+    -- past the last one the end zone (AreaID MysteryStoreRainbowEnd) fills
+    -- with coins and vaults. Every other farm is paused while this drives the
+    -- pets, so nothing pulls them or the character elsewhere.
+    local RAINBOW_CHEST_ID = "^Rainbow Chest (%d+) %(Mystery Store%)$"
+    local RAINBOW_END_AREA = "MysteryStoreRainbowEnd"
     local RAINBOW_CHEST_POS = {
         Vector3.new(15676, 2020, -15580),
         Vector3.new(15552, 2036, -15580),
@@ -3489,58 +3855,79 @@ do
         Vector3.new(14557, 2162, -15580),
     }
     local RAINBOW_END_POS = Vector3.new(14467, 2162, -15580)
-    local rainbowRunning = false
-    loop("mstrainbow", 3, function()
-        local m = mods()
-        if not m then return setStatus("mstrainbow", "Squishy Trading isn't in this game version") end
-        if not m.Rainbow.Enabled() then return setStatus("mstrainbow", "Rainbow Chests are disabled") end
-        local pub = m.Rainbow.Published()
-        if not pub then
-            if S.rainbowOverride and not rainbowRunning then S.rainbowOverride = false end
-            local tokens = tonumber(m.Rainbow.ChestTokens()) or 0
-            local period = m.Rainbow.PeriodSeconds()
-            return setStatus("mstrainbow", ("Waiting for Rainbow  ·  %d tokens  ·  opens every %dm"):format(tokens, math.floor(period / 60)))
-        end
-        if rainbowRunning then return end
-        rainbowRunning = true
-        S.rainbowOverride = true
-        S.counts.mstrainbow = (S.counts.mstrainbow or 0) + 1
-        local run = S.counts.mstrainbow
-        UI.toast("AUTO RAINBOW", "Rainbow Chests detected — overriding other farms and heading to the rainbow!", Color3.fromRGB(255, 150, 220))
-        setStatus("mstrainbow", "Teleporting to the Rainbow Pad...")
-        task.spawn(function()
-            local ok = withTeleport(function(root)
-                root.Anchored = true
-                root.CFrame = CFrame.new(RAINBOW_PAD_POS)
-                task.wait(2)
-                while S.on.mstrainbow and alive() do
-                    local okPub, stillOpen = pcall(m.Rainbow.Published)
-                    if not (okPub and stillOpen) then break end
-                    for i, pos in ipairs(RAINBOW_CHEST_POS) do
-                        if not (S.on.mstrainbow and alive()) then break end
-                        local okP2, so2 = pcall(m.Rainbow.Published)
-                        if not (okP2 and so2) then break end
-                        setStatus("mstrainbow", ("Chest %d / 10  ·  run #%d  ·  pets attacking"):format(i, run))
-                        root.CFrame = CFrame.new(pos)
-                        root.Anchored = true
-                        task.wait(4)
-                    end
-                    if S.on.mstrainbow and alive() then
-                        setStatus("mstrainbow", ("End zone  ·  run #%d  ·  collecting rewards"):format(run))
-                        root.CFrame = CFrame.new(RAINBOW_END_POS)
-                        root.Anchored = true
-                        task.wait(3)
-                    end
-                    run += 1
+    local function rainbowTargets()
+        local folder = G.THINGS:FindFirstChild("Breakables")
+        local chest, chestN, ends = nil, math.huge, {}
+        if not folder then return nil, nil, ends end
+        for _, b in ipairs(folder:GetChildren()) do
+            if b:IsA("Model") then
+                local n = tonumber(tostring(b:GetAttribute("BreakableID") or ""):match(RAINBOW_CHEST_ID))
+                if n then
+                    if n < chestN then chest, chestN = b, n end
+                elseif b:GetAttribute("AreaID") == RAINBOW_END_AREA then
+                    ends[#ends + 1] = b
                 end
-            end)
-            rainbowRunning = false
-            S.rainbowOverride = false
-            local okT, tokens = pcall(m.Rainbow.ChestTokens)
-            setStatus("mstrainbow", ok
-                and ("Rainbow closed  ·  %d runs  ·  %d tokens left  ·  farms resumed"):format(run - 1, okT and tonumber(tokens) or 0)
-                or ("Rainbow run failed  ·  farms resumed"))
-        end)
+            end
+        end
+        return chest, chest and chestN or nil, ends
+    end
+    local function rainbowOpen(m)
+        local ok, pub = pcall(m.Rainbow.Published)
+        return ok and pub ~= nil and pub ~= false
+    end
+    -- chests (priority 60) give the Gumball Tokens, so they outrank cranking;
+    -- the end zone (30) only farms coins, so restocking, requests and
+    -- cranking all come first and it fills whatever time is left
+    local rainbowTokensAtOpen
+    loop("mstrainbow", 0.5, function()
+        local m = mods()
+        local function stop() MStore.unclaim("rainbowChest") MStore.unclaim("rainbowEnd") end
+        if not m then stop() return setStatus("mstrainbow", "Squishy Trading isn't in this game version") end
+        if not MStore.plot() then stop() return setStatus("mstrainbow", "Join Squishy Trading to use this") end
+        local okE, enabled = pcall(m.Rainbow.Enabled)
+        if okE and enabled == false then stop() return setStatus("mstrainbow", "The Giant Rainbow is disabled right now") end
+        if not rainbowOpen(m) then
+            stop()
+            if rainbowTokensAtOpen then
+                setStatus("mstrainbow", ("Rainbow closed  ·  +%d tokens this rainbow  ·  %d tokens now"):format(
+                    math.max(0, MStore.tokens(m) - rainbowTokensAtOpen), MStore.tokens(m)))
+                rainbowTokensAtOpen = nil
+                return
+            end
+            return setStatus("mstrainbow", ("Waiting for the Giant Rainbow  ·  %d tokens  ·  opens every %dm"):format(
+                MStore.tokens(m), math.floor((tonumber(m.Rainbow.PeriodSeconds()) or 7200) / 60)))
+        end
+        if not rainbowTokensAtOpen then
+            rainbowTokensAtOpen = MStore.tokens(m)
+            UI.toast("AUTO RAINBOW", "Giant Rainbow is open - your pets are heading for the chests", Color3.fromRGB(255, 150, 220))
+        end
+        local chest, chestN, ends = rainbowTargets()
+        local part = tonumber(workspace:GetAttribute(m.Rainbow.ATTR.Part)) or 1
+        local label
+        if chest or part <= #RAINBOW_CHEST_POS then
+            MStore.unclaim("rainbowEnd")
+            local n = chestN or math.max(part, 1)
+            label = chest and ("Breaking Rainbow Chest %d / %d"):format(n, m.Rainbow.CHESTS) or ("Waiting for Rainbow Chest %d to spawn"):format(n)
+            MStore.claim("rainbowChest", 60, function()
+                local c = rainbowTargets()
+                local okP, cp = pcall(function() return c:GetPivot().Position end)
+                return (c and okP) and (cp + Vector3.new(0, 4, 12)) or RAINBOW_CHEST_POS[math.clamp(n, 1, #RAINBOW_CHEST_POS)]
+            end, { label = label, ttl = 2, targets = function()
+                local c = rainbowTargets()
+                return c and { c } or {}
+            end })
+        else
+            MStore.unclaim("rainbowChest")
+            label = #ends > 0 and ("Rainbow end zone  ·  %d coin piles and vaults"):format(#ends) or "Rainbow end zone  ·  waiting for it to refill"
+            MStore.claim("rainbowEnd", 30, function() return MStore.gumballStand() or RAINBOW_END_POS end, { label = label, ttl = 2, targets = function()
+                local _, _, e = rainbowTargets()
+                return e
+            end })
+        end
+        local holder = Director.holder
+        local mine = holder == "rainbowChest" or holder == "rainbowEnd"
+        setStatus("mstrainbow", mine and ("%s  ·  %d pets  ·  %d tokens"):format(label, Director.pets or 0, MStore.tokens(m))
+            or ("%s  ·  paused for: %s"):format(label, MStore.doing() or "another task"))
     end)
 end
 -- EQUIP BEST / ANTI AFK ----------------------------------------------
@@ -3641,13 +4028,18 @@ loop("relics", 20, function()
     setStatus("relics", ("%d / %d relics found  ·  +%d this session"):format(#save().ShinyRelics, total, S.counts.relics))
 end)
 do
-    local cache
+    local cache, lastAsk = nil, -math.huge
     loop("presents", 10, function()
-        if not cache then
+        if inInstance() then
+            cache = nil
+            return setStatus("presents", ("Hidden presents are in the main world  ·  %d found this session"):format(S.counts.presents))
+        end
+        if (type(cache) ~= "table" or next(cache) == nil) and os.clock() - lastAsk >= 60 then
+            lastAsk = os.clock()
             local ok, list = pcall(G.Network.Invoke, "Hidden Presents: Request Cache")
             if ok and type(list) == "table" then cache = list end
         end
-        if type(cache) ~= "table" then return setStatus("presents", "Waiting for the present list") end
+        if type(cache) ~= "table" then return setStatus("presents", "The game hasn't sent a present list yet  ·  asking again every minute") end
         local left = 0
         for key, p in pairs(cache) do
             if p and p.ID then
@@ -5484,7 +5876,7 @@ do
         UI.glassAdd(panel)
         UI.pad(panel, 16, 12, 8, 8)
         UI.new("UIListLayout", { Padding = UDim.new(0, 3), SortOrder = Enum.SortOrder.LayoutOrder }, panel)
-        local ROWS = { "coins", "level", "booth", "boxes", "upgrades", "rush", "order", "bulk", "party", "rainbow" }
+        local ROWS = { "now", "coins", "level", "booth", "boxes", "upgrades", "rush", "order", "bulk", "party", "rainbow" }
         local lines = {}
         for i, key in ipairs(ROWS) do
             local l = UI.label(panel, { text = "", size = 11, sz = UDim2.new(1, 0, 0, 15), z = 5, rich = true })
@@ -5504,6 +5896,12 @@ do
                             for _, k in ipairs(ROWS) do if k ~= "coins" then lines[k].Text = "" end end
                             return
                         end
+                        local doing = MStore.doing()
+                        row("now", "Doing now", doing or "nothing needs you - free to move", (function()
+                            local D = MStore.Director
+                            local c = D and D.holder and D.claims[D.holder]
+                            return c ~= nil and c.pri >= 60
+                        end)())
                         local coins = MStore.coins(m)
                         row("coins", "Store Coins", short(coins))
                         local level, nxt, price = MStore.nextLevel(plot, m)
@@ -5570,11 +5968,12 @@ do
                         local rainbowText = "-"
                         pcall(function()
                             if m.Rainbow.Published() then
-                                local auto = S.rainbowOverride and "  ·  AUTO" or ""
-                                rainbowText = ("OPEN  ·  %d tokens%s"):format(tonumber(m.Rainbow.ChestTokens()) or 0, auto)
+                                local part = tonumber(workspace:GetAttribute(m.Rainbow.ATTR.Part)) or 0
+                                rainbowText = ("OPEN  ·  %s  ·  %d tokens%s"):format(
+                                    part > m.Rainbow.CHESTS and "end zone" or ("chest %d"):format(math.max(part, 1)),
+                                    MStore.tokens(m), S.rainbowOverride and "  ·  AUTO" or "")
                             else
-                                rainbowText = ("%d tokens  ·  every %dm"):format(
-                                    tonumber(m.Rainbow.ChestTokens()) or 0, math.floor(m.Rainbow.PeriodSeconds() / 60))
+                                rainbowText = ("%d tokens  ·  every %dm"):format(MStore.tokens(m), math.floor(m.Rainbow.PeriodSeconds() / 60))
                             end
                         end)
                         row("rainbow", "Rainbow Chests", rainbowText, rainbowText:find("OPEN") ~= nil)
@@ -5584,18 +5983,22 @@ do
             end
         end)
     end
-    UI.toggle(s, "mstfarm", "Store Farm", "Pets break every box crate and coin pile in your store, lootbags collected", false, function(on)
+    UI.toggle(s, "mstcelestial", "Always Put Up Celestials", "A customer heading to your store wants a Celestial Box: drops everything (even the rainbow), goes to the Stock Pad and gets it on the booth - takes the weakest box off if the booth is full", true)
+    UI.status(s, "mstcelestial", "Off")
+    UI.toggle(s, "mstrequests", "Serve Box Requests", "Other customers asking for one exact box get it shelved too - Exotic and up before the rainbow chests, lower tiers when nothing else is going on", true)
+    UI.status(s, "mstrequests", "Off")
+    UI.toggle(s, "mstfarm", "Store Farm", "Pets break every box crate and coin pile in your store, lootbags collected - whenever no event job needs you elsewhere", false, function(on)
         if on then MStore.startFarm() end
     end)
     UI.status(s, "mstfarm", "Off")
     UI.toggle(s, "mstpark", "Stand On Stock Pad", "While Store Farm runs you're kept on the pad, so the booth refills nonstop", true)
-    UI.toggle(s, "mststock", "Auto Restock Booth", "Booth has a gap: hops onto the Stock Pad until it's full, then back to your spot", false)
+    UI.toggle(s, "mststock", "Auto Restock Booth", "While you're away (rainbow, gumball, bulk buyer) and the booth runs low, hops back to refill it; during a Rush, its run-up or a Street Party the booth is kept full", false)
     UI.status(s, "mststock", "Off")
     UI.toggle(s, "mstlevel", "Auto Store Levels", "Buys the next store level the moment you have the coins", false)
     UI.status(s, "mstlevel", "Off")
     UI.toggle(s, "mstupgrades", "Auto Store Upgrades", "Cheapest upgrade first (slots, pad speed, customers, coins, drops) - saves for the next level", false)
     UI.status(s, "mstupgrades", "Off")
-    UI.toggle(s, "mstcombine", "Auto Merge Boxes", "Merges boxes into the next tier, keeping a stock of each tier back", false)
+    UI.toggle(s, "mstcombine", "Auto Merge Boxes", "Merges boxes into the next tier, keeping a stock of each tier back - never merges away the tier the Bulk Buyer or a Celebrity Order wants", false)
     UI.status(s, "mstcombine", "Off")
     UI.slider(s, "mstCombineTo", "Merge up to tier (5 = Mythical, 9 = Celestial)", 2, 9, 5, 1)
     UI.slider(s, "mstKeepBoxes", "Boxes to keep of each tier", 0, 500, 40, 10)
@@ -5611,15 +6014,15 @@ do
     UI.status(s, "mstgift", "Off")
     UI.toggle(s, "mstrushalert", "Customer Rush Alerts", "Toasts the moment a Customer Rush starts in Squishy Trading", true)
     UI.status(s, "mstrushalert", "Off")
-    UI.toggle(s, "mstbulk", "Auto Bulk Buyer", "Sells boxes to the Bulk Buyer when they visit (every 30 min for 5 min), respects the keep-boxes reserve", false)
+    UI.toggle(s, "mstbulk", "Auto Bulk Buyer", "Walks up to the Bulk Buyer when he visits (every 30 min for 5 min) and makes the one sale he allows - up to 25 of his tier for a coin fee per box. Only when you have more than the keep-boxes amount, never Celestials", false)
     UI.status(s, "mstbulk", "Off")
-    UI.toggle(s, "mstgumball", "Auto Gumball Machine", "Cranks the Gumball Machine in the Rainbow area for diamonds and potions (costs Store Coins)", false)
+    UI.toggle(s, "mstgumball", "Auto Gumball Machine", "Spends your Gumball Tokens (from Rainbow Chests) on the Gumball Machine, up to 10 per crank", false)
     UI.status(s, "mstgumball", "Off")
     UI.toggle(s, "mstpartyalert", "Street Party Alerts", "Toasts when a Street Party starts (variant bonuses and crowd scoring)", true)
     UI.status(s, "mstpartyalert", "Off")
     UI.toggle(s, "mstrainbowalert", "Rainbow Chest Alerts", "Toasts when Rainbow Chests open (every 2 hours for 45 min)", true)
     UI.status(s, "mstrainbowalert", "Off")
-    UI.toggle(s, "mstrainbow", "Auto Rainbow Chests", "Teleports to the Giant Rainbow when it opens and walks through every chest so your pets break them - overrides Farm, Area Farm and Store Farm while active", false)
+    UI.toggle(s, "mstrainbow", "Auto Rainbow Chests", "When the Giant Rainbow opens, follows each chest as it spawns and sends every pet at it, then farms the end zone next to the Gumball Machine. Celestial and big requests, the Bulk Buyer and an empty booth still come first", false)
     UI.status(s, "mstrainbow", "Off")
 
     s = UI.section(eventTab, "Season pass", THEME.gold)
